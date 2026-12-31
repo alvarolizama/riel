@@ -180,12 +180,24 @@ The package in `hermes_plugin/riel/` registers six tools, the `/riel` command, t
 
 ```bash
 hermes plugins install "https://github.com/alvarolizama/riel.git#hermes_plugin/riel" --force --enable --yes-deps
-hermes plugins validate hermes_plugin/riel
+hermes plugins validate ~/.hermes/plugins/riel
 ```
 
-The installer copies only the `hermes_plugin/riel` subdirectory into `$HERMES_HOME/plugins/riel`; plugins are per profile. There is no `.git` inside the installed copy, so upgrading means reinstalling with the same command. Restart the gateway from outside the gateway process, then start a new session. For a local checkout use `"file://$(pwd)#hermes_plugin/riel"`.
+The installer copies only the `hermes_plugin/riel` subdirectory into `$HERMES_HOME/plugins/riel` (`~/.hermes` for the default profile, or the profile's directory for a named profile; named profiles inherit base plugins unless overridden). There is no `.git` inside the installed copy, so upgrading means reinstalling with the same command. Restart the gateway from outside the gateway process, then start a new session. For a local checkout use `"file://$(pwd)#hermes_plugin/riel"`.
 
 **Requirements:** Python 3 and Hermes. The engine and plugin layer are stdlib only; FastAPI is used solely by the dashboard routes that ship with the Hermes desktop.
+
+## Upgrading from v5 (clean cut)
+
+Riel v6 does not read v5 contract files (v5 kept state in `.md` bullets; v6 keeps canonical `.json`). Upgrading an agent or fleet is three steps:
+
+1. **Install the v6 package and restart the gateway.** Reinstall with the command above, confirm `version: 6.0.0` in `$HERMES_HOME/plugins/riel/plugin.yaml`, then restart `hermes-gateway.service` **from a shell outside the gateway** (e.g. another terminal or SSH session) and start a new chat session so Hermes registers the six v6 tools and their schemas.
+2. **Refresh the operator skill.** The plugin does not ship or install skills. Make sure your `riel-workflow` skill is `version: 6.0.0` (or compatible with v6) — skills still targeting the v5 Markdown contracts or old verbs like `new` will mislead the model.
+3. **Archive old `.riel/` state per repository.** For each repository that has a `.riel/` directory from v5, call `riel_clean` once with the absolute `worktree` and **without** `force`:
+   ```json
+   {"worktree": "/absolute/path/to/repo"}
+   ```
+   This moves all previous contracts, shapings, logs and the old `project.md` into a sha256-verified folder `.riel/archive/<timestamp>/` (returning `archived_to` and a `restore` command) and leaves `.riel/` clean for v6. A second `clean` reports `nothing to clean`. Use `force=true` only if you explicitly want to delete v5 state without writing a new archive. If `.riel/` was ever committed to git, unstage or commit its removal deliberately.
 
 ## Development
 
@@ -196,7 +208,7 @@ make test       # full stdlib regression suite (engine, plugin layer, docs)
 make lint       # byte-compile Python; shellcheck scripts/*.sh when present and installed
 make validate   # static docs consistency checks for v6
 make digest     # alias of validate
-make bench      # engine status latency via scripts/bench-engine.py (optionally N=200)
+make bench      # engine status/list/note latency via scripts/bench-engine.py (optionally N=200)
 ```
 
 `templates/` ships reference specs as JSON (`run.spec.json`, `shaping.spec.json`, `project.spec.json`). `specs/` holds the versioned format and package specifications; `specs/v6-contract.md` is the binding design contract for this release.
