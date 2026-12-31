@@ -3,6 +3,27 @@
 Notable changes to Riel. Version numbers refer to `hermes_plugin/riel/plugin.yaml`;
 packaged guides carry their own versions.
 
+## 6.1.0
+
+Storage-layout release. Riel 6.1.0 keeps the v6 model (same engine `dispatch`, same six tools, `proves`, evidence valid by command, lifecycle, `close` with `answer`, scope baseline and hooks) and removes generated Markdown view files from disk.
+
+### Added
+- **`include_markdown` internal status option**: `run status` with `args.include_markdown: true` returns a top-level `markdown` string rendered in memory from the canonical run dict; it writes no file and is used by the desktop chip's HTTP route.
+- **`spec.shaping` context paths**: `run create` and `update` accept either a shaping slug in `.riel/shapings/` or an existing relative `.md` path in the worktree used as free context (`{"slug", "path", "id": null}` plus `shaping_sha` over the file bytes). `shaping_changed` compares the current hash of that file and stays informational only.
+- **`shape status` returns `markdown`** with the raw text of `.riel/shapings/<slug>.md` and `path` to that file.
+
+### Changed
+- **BREAKING (storage layout vs 6.0.0): runs are JSON only.** `.riel/runs/<slug>.json` is the sole run artifact; the generated `.md` view is no longer written to disk. The desktop chip renders the contract Markdown in memory on request from the canonical JSON. `run archive` moves the JSON (plus any orphan `.md` from an older layout if present) and never recreates one.
+- **BREAKING (storage layout vs 6.0.0): shapings live only in editable Markdown.** `.riel/shapings/<slug>.md` is the single source of truth (first line `<!-- riel-shape id:shp_... -->`); there is no shaping `.json`. `shape create`/`update` write the clean Markdown, and `shape status`/`validate` parse the file live from disk so manual edits via `write_file`/`patch` are reflected immediately. Format rules are tolerant (headings case-insensitive and unordered, `###` findings, free bodies, optional `- source:`); validation only requires non-empty `question` and `answer`, at least one finding or `decided_by`, and valid cited sources.
+- **BREAKING (storage layout vs 6.0.0): project is JSON only.** `.riel/project.json` is written without any generated `.md` view file beside it.
+- **Run and project status return `path`** (`.riel/runs/<slug>.json`, `.riel/project.json`) and `shape status` returns `path` (`.riel/shapings/<slug>.md`).
+- **Guide frontmatter and documentation bumped to 6.1.0**: all five guides, both READMEs, the specs (`spec-run.md`, `spec-shaping-format.md`, `spec-project.md`, `spec-plugin-package.md`, plus a pointer note in `specs/v6-contract.md` to `specs/v6.1-layout.md`) describe the new layout.
+
+### Removed
+- **BREAKING (storage layout vs 6.0.0): the `view` key** is no longer returned in run, shape or project responses (run status/list/create/update and shape/project status carried the old rendered-Markdown field); use `path` and, for shapings, `markdown`.
+- **BREAKING (storage layout vs 6.0.0): generated view files**: `.riel/runs/<slug>.md` and the project Markdown view are gone from disk; shaping `.json` files are no longer created or read (`shape list`/`status`/`create` ignore leftover shaping `.json` files).
+- `created_at`/`updated_at` and the `format` field are no longer part of the shaping payload; the shaping dict carries content fields plus `slug`, `id` and `path`.
+
 ## 6.0.0
 
 Clean break release. Riel 6.0.0 replaces the Markdown-first v5 contract model with canonical JSON state plus generated Markdown views, a six-tool surface and a lower-friction run flow. There is no compatibility reader, converter or migration path for v5 `.riel/` files.

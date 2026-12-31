@@ -1,7 +1,7 @@
 ---
 topic: delegate
 trigger: "Use when splitting a Riel contract across subagents: phase slice briefs with exact allowlists (Mode A) or a whole contract in its own git worktree (Mode B), with parent-side verification."
-version: 6.0.0
+version: 6.1.0
 ---
 # delegate — Splitting a contract across workers
 
@@ -13,7 +13,7 @@ Use one mode per wave and never mix them. Mode A (the default) keeps the contrac
 
 ## Mode A: phase slice brief
 
-Generate a slice with `riel_run(verb="slice", slug="slug", phase="F1")`. It returns a JSON `slice` object with the run's global fields (`slug`, `title`, `objective`, `context`, `deliverable`, `constraints`, `do_not`, `scope`) and one phase (`id`, `title`, `steps`, `depends_on`, `claims`, `gates`). Write the brief to a file under `.riel/` or to an absolute scratch path outside the worktree, and give the child only that absolute path.
+Generate a slice with `riel_run(verb="slice", slug="slug", phase="F1")`. It returns a JSON `slice` object with the run's global fields (`slug`, `title`, `objective`, `context`, `deliverable`, `constraints`, `do_not`, `scope`) and one phase (`id`, `title`, `steps`, `depends_on`, `claims`, `gates`). Run state is canonical JSON at `.riel/runs/<slug>.json` (no `.md` view is written in `.riel/runs/`), so the parent alone reads and updates it with `status`/`slice`/`update`. Write the brief to a file under `.riel/` or to an absolute scratch path outside the worktree, and give the child only that absolute path.
 
 The brief must state: the absolute worktree path; the exact file allowlist (and the matching `scope.allow` and `deny` globs); the gates and `proves` claims that will measure the work; what is already implemented; pre-existing failing tests that are not the child's task; and a hard prohibition on calling any `riel_*` tool. The parent owns `.riel/`; a child calling `riel_note` would re-run gates or mutate state under the parent. Tell the child to stop and report when work exceeds the allowlist or needs a design decision.
 

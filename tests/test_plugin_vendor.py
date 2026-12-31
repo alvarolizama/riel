@@ -1,7 +1,7 @@
 """Regression tests for the Hermes plugin package layout and wiring (v6).
 
 Stdlib-only and Hermes-free. Package/wiring tests run against the REAL package
-files: tree layout, manifest, the 6.0.0 version contract, schemas vs handlers,
+files: tree layout, manifest, the 6.1.0 version contract, schemas vs handlers,
 and the loader retry. Handler behavior lives in `test_plugin_v6.py` (with the
 engine mocked); end-to-end behavior with the real engine lives in
 `test_plugin_v6_integration.py`.
@@ -26,7 +26,7 @@ PLUGIN = REPO / "hermes_plugin" / "riel"
 sys.path.insert(0, str(REPO))
 
 MANIFEST = PLUGIN / "plugin.yaml"
-VERSION = "6.0.0"
+VERSION = "6.1.0"
 TOOLS = (
     "riel_guide", "riel_project", "riel_shape", "riel_run", "riel_note",
     "riel_clean",
@@ -148,9 +148,9 @@ class PackageTest(unittest.TestCase):
 
 
 class VersionContractTest(unittest.TestCase):
-    """6.0.0 — said identically by manifest, README and engine."""
+    """6.1.0 — said identically by manifest, README and engine."""
 
-    def test_the_manifest_is_6_0_0(self):
+    def test_the_manifest_is_6_1_0(self):
         self.assertEqual(_manifest_field("version"), VERSION, MANIFEST)
 
     def test_the_package_readme_says_the_same_version(self):
@@ -222,7 +222,7 @@ class LoaderRetryTest(unittest.TestCase):
         broken = Path(tmp) / "broken.py"
         broken.write_text("raise RuntimeError('half-written update')\n", encoding="utf-8")
         nodispatch = Path(tmp) / "nodispatch.py"
-        nodispatch.write_text("VERSION = '6.0.0'\n", encoding="utf-8")
+        nodispatch.write_text("VERSION = '6.1.0'\n", encoding="utf-8")
         good = Path(tmp) / "good.py"
         good.write_text(
             "def dispatch(request, worktree):\n"

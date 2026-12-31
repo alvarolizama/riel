@@ -4,10 +4,11 @@ Three layers, each with the cheapest honest check available:
 
   * package wiring — manifest/paths, and the two rules the SDK enforces on a
     disk plugin (allowed import specifiers, no hardcoded colors);
-  * `ledger_status.read_run` — stdlib-only, driven by the STUB engine
-    (`_stub_engine.py`, the 2.0 run contract) against a real temp worktree:
-    one bounded, symlink-safe read answering `{present, worktree, markdown,
-    status}`;
+  * `ledger_status.read_run` / `read_runs` — stdlib-only, against a real temp
+    worktree with `tools._call_engine` mocked: one bounded, symlink-safe read
+    answering `{present, worktree, markdown, status}` where the markdown is
+    the engine's in-memory render (`include_markdown: true`), never a `.md`
+    file on disk;
   * the chip itself — the plugin file is loaded by a real Node process against
     stubbed `@hermes/plugin-sdk` / `react` modules, `register()` is called,
     the gateway events are emitted and the component is rendered, so a syntax
@@ -449,11 +450,11 @@ class ReadRunTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="riel-status-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def write_contract(self, root, slug="demo", markdown="# Run: demo\n"):
+    def write_contract(self, root, slug="demo"):
+        """v6.1: a run is `.riel/runs/<slug>.json` ONLY — no `.md` is written."""
         runs = Path(root) / ".riel" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / f"{slug}.json").write_text(json.dumps({"slug": slug}), encoding="utf-8")
-        (runs / f"{slug}.md").write_text(markdown, encoding="utf-8")
         return runs
 
     def status_dict(self, slug="demo", lifecycle="active", done=False, **over):
@@ -483,27 +484,58 @@ class ReadRunTest(unittest.TestCase):
         self.assertFalse(report["present"])
         self.assertIn("not a directory", report["error"])
 
-    def test_reads_the_markdown_view_and_the_status_object(self):
-        self.write_contract(self.tmp, "demo", "# Run: demo\n\nbody\n")
+    def test_reads_markdown_from_the_engine_and_the_status_object(self):
+        self.write_contract(self.tmp, "demo")
         status_data = self.status_dict("demo")
+        rendered = "# Run: demo\n\nbody\n"
         calls = []
 
         def fake(resource, action, args, worktree, timeout=30):
             calls.append((resource, action, args, worktree, timeout))
-            return {"ok": True, "contract": status_data}
+            self.assertEqual(action, "status")
+            return {"ok": True, "contract": status_data, "markdown": rendered}
 
         with mock.patch.object(self.status.tools, "_call_engine", side_effect=fake):
             report = self.status.read_run(self.tmp, "demo")
+        self.assertFalse((Path(self.tmp) / ".riel" / "runs" / "demo.md").exists(),
+                         "v6.1 writes no .md beside the run")
         self.assertTrue(report["present"])
         self.assertEqual(report["slug"], "demo")
-        self.assertEqual(report["markdown"], "# Run: demo\n\nbody\n")
-        self.assertEqual(report["chars"], len(report["markdown"]))
+        self.assertEqual(report["markdown"], rendered)
+        self.assertEqual(report["chars"], len(rendered))
         self.assertEqual(report["status"], status_data)
         self.assertIsInstance(report["updated"], int)
         self.assertGreaterEqual(report["stale_secs"], 0)
-        self.assertEqual(calls[0][:3], ("run", "status", {"slug": "demo"}))
+        self.assertEqual(len(calls), 1, "ONE engine call answers status AND markdown")
+        self.assertEqual(calls[0][:3], ("run", "status",
+                                        {"slug": "demo", "include_markdown": True}))
         self.assertEqual(calls[0][3], os.path.realpath(self.tmp))
         self.assertEqual(calls[0][4], self.status.TIMEOUT_SECS)
+
+    def test_read_run_uses_the_engine_markdown_and_ignores_any_md_on_disk(self):
+        """No `.md` on disk is needed, and a `.md` bait is never read."""
+        runs = self.write_contract(self.tmp, "demo")
+        status_data = self.status_dict("demo")
+        rendered = "# Run: demo\n\nrendered in memory\n"
+
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               return_value={"ok": True, "contract": status_data,
+                                             "markdown": rendered}):
+            report = self.status.read_run(self.tmp, "demo")
+        self.assertTrue(report["present"])
+        self.assertEqual(report["markdown"], rendered)
+        self.assertEqual(report["chars"], len(rendered))
+        self.assertFalse((runs / "demo.md").exists())
+
+        (runs / "demo.md").write_text("BAIT GARBAGE — never read\n", encoding="utf-8")
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               return_value={"ok": True, "contract": status_data,
+                                             "markdown": rendered}):
+            report = self.status.read_run(self.tmp, "demo")
+        self.assertTrue(report["present"])
+        self.assertEqual(report["markdown"], rendered)
+        self.assertNotIn("BAIT GARBAGE", report["markdown"])
+        self.assertEqual(report["status"], status_data)
 
     def test_a_worktree_is_symlink_resolved_before_reading(self):
         real = tempfile.mkdtemp(prefix="riel-real-")
@@ -512,8 +544,10 @@ class ReadRunTest(unittest.TestCase):
         link = Path(self.tmp) / "link"
         link.symlink_to(real, target_is_directory=True)
         status_data = self.status_dict("demo")
-        with mock.patch.object(self.status.tools, "_call_engine",
-                               return_value={"ok": True, "contract": status_data}):
+        with mock.patch.object(
+                self.status.tools, "_call_engine",
+                return_value={"ok": True, "contract": status_data,
+                              "markdown": "# Run: demo\n"}):
             report = self.status.read_run(str(link), "demo")
         self.assertTrue(report["present"])
         self.assertEqual(report["worktree"], os.path.realpath(real))
@@ -592,13 +626,15 @@ class ReadRunTest(unittest.TestCase):
 
         def fake(resource, action, args, worktree, timeout=30):
             calls.append((resource, action, args, worktree, timeout))
-            return {"ok": True, "contract": status_data}
+            return {"ok": True, "contract": status_data, "markdown": "# Run: demo\n"}
 
         with mock.patch.object(self.status.tools, "_call_engine", side_effect=fake):
             report = self.status.read_run(self.tmp, "demo", timeout=9)
         self.assertTrue(report["present"])
         self.assertEqual(report["status"], status_data)
-        self.assertEqual(calls, [("run", "status", {"slug": "demo"},
+        self.assertEqual(report["markdown"], "# Run: demo\n")
+        self.assertEqual(calls, [("run", "status",
+                                  {"slug": "demo", "include_markdown": True},
                                   os.path.realpath(self.tmp), 9)])
 
     def test_engine_errors_are_reported_not_raised(self):
@@ -609,8 +645,20 @@ class ReadRunTest(unittest.TestCase):
             detail = self.status.read_run(self.tmp, "demo")
         self.assertFalse(listing["present"])
         self.assertEqual(listing["error"], "engine down")
-        self.assertTrue(detail["present"])
-        self.assertEqual(detail["status"], {"error": "engine down"})
+        # An engine refusal (`ok: false`) is the absent structure plus `error`.
+        self.assertFalse(detail["present"])
+        self.assertEqual(detail["error"], "engine down")
+        self.assertEqual(detail["markdown"], "")
+        self.assertIsNone(detail["status"])
+
+    def test_engine_crash_is_reported_not_raised(self):
+        self.write_contract(self.tmp, "demo")
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               side_effect=RuntimeError("jammed")):
+            detail = self.status.read_run(self.tmp, "demo")
+        self.assertFalse(detail["present"])
+        self.assertIn("jammed", detail["error"])
+        self.assertEqual(detail["markdown"], "")
 
     def test_active_and_pending_consume_only_the_v6_shape(self):
         self.assertTrue(self.status._is_active({"lifecycle": "active"}))
@@ -660,7 +708,6 @@ class PluginApiRouteTest(unittest.TestCase):
             runs = Path(tmp) / ".riel" / "runs"
             runs.mkdir(parents=True)
             (runs / "demo.json").write_text('{"slug": "demo"}', encoding="utf-8")
-            (runs / "demo.md").write_text("# Run: demo\n", encoding="utf-8")
             status_data = {
                 "slug": "demo", "lifecycle": "active", "done": False, "rev": 1,
                 "claims": {"P1": "open"}, "gates": {"G1": "pending"}, "open": {},
@@ -672,7 +719,8 @@ class PluginApiRouteTest(unittest.TestCase):
                 if action == "list":
                     return {"ok": True, "contracts": [status_data]}
                 if action == "status":
-                    return {"ok": True, "contract": status_data}
+                    return {"ok": True, "contract": status_data,
+                            "markdown": "# Run: demo\n"}
                 return {"ok": False, "error": "unexpected action"}
 
             with mock.patch.object(self.api._ledger_status.tools, "_call_engine",

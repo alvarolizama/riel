@@ -2,7 +2,7 @@
 
 A project is an ordering of shaping nodes. It is optional: one question needs only its shaping and its run. A project holds no gates, commands or evidence of its own; its progress is derived from linked runs and persisted results.
 
-## Canonical JSON and generated view
+## Canonical JSON only
 
 `.riel/project.json` has `format: "riel-project/v2"`:
 
@@ -19,9 +19,9 @@ A project is an ordering of shaping nodes. It is optional: one question needs on
 }
 ```
 
-`.riel/project.md` is a generated view regenerated on every write from the JSON; it begins with a generated-file comment and must not be edited by hand. The engine is the only writer.
+A project is JSON only: in Riel 6.1.0 the engine writes `.riel/project.json` and no Markdown view file beside it. The engine is the only writer; change it with `riel_project(verb="update")`.
 
-Each node has `id` (unique; auto `S1..Sn` when omitted), `title` (required), `question` (defaults to `title`), optional `shaping` (a shaping slug that must exist in `.riel/shapings/`), `depends_on` (list of node ids, acyclic and valid), and optional `run` (an explicit run slug that links the node). Duplicate ids, unknown edges, cycles and missing shaping slugs are validation issues; `create` refuses them and writes nothing.
+Each node has `id` (unique; auto `S1..Sn` when omitted), `title` (required), `question` (defaults to `title`), optional `shaping` (a shaping slug that must exist as `.riel/shapings/<slug>.md`), `depends_on` (list of node ids, acyclic and valid), and optional `run` (an explicit run slug that links the node). Duplicate ids, unknown edges, cycles and missing shaping slugs are validation issues; `create` refuses them and writes nothing.
 
 ## Results persistence
 
@@ -40,8 +40,10 @@ The engine writes results whenever a linked run reaches `done` or `superseded`, 
 ```
 title, done: bool, next: str,
 nodes: [{id, title, question, shaping, depends_on, status, run, done}],
-path: ".riel/project.json", view: ".riel/project.md"
+path: ".riel/project.json"
 ```
+
+No rendered-Markdown key is returned (the project has no view file on disk).
 
 A node links to runs whose `run["shaping"]["slug"] == node["shaping"]`; if the node defines an explicit `run` slug, that run also links it. Node `status` precedence:
 
@@ -54,9 +56,9 @@ The project `done` bool is true when every node is `done`. `next` is the id of t
 
 ## Actions
 
-- `create`: args `spec` (`title` optional, `nodes` required non-empty, `force` bool default false). Validates unique ids, DAG, and existing shaping slugs. Refuses an existing `project.json` without `force`. Writes JSON and view; returns `project` status.
-- `update`: args `title` and/or `nodes` and/or `spec` (`{title, nodes}`), also accepts direct fields. Rewrites JSON and view; returns `project` status.
+- `create`: args `spec` (`title` optional, `nodes` required non-empty, `force` bool default false). Validates unique ids, DAG, and existing shaping slugs (`.riel/shapings/<slug>.md`). Refuses an existing `project.json` without `force`. Writes JSON only (no view file); returns `project` status with `path`.
+- `update`: args `title` and/or `nodes` and/or `spec` (`{title, nodes}`), also accepts direct fields. Rewrites JSON only; returns `project` status with `path`.
 - `validate`: optional `spec` or the stored project; returns `ok: true` with `valid`, `issues`, `warnings`.
-- `status`: no args. Missing `project.json` returns `ok: false` (`no project file at .riel/project.json`). Reads `.riel/runs/*.json`, derives states, syncs `results` for linked done runs, and returns `project` status.
+- `status`: no args. Missing `project.json` returns `ok: false` (`no project file at .riel/project.json`). Reads `.riel/runs/*.json`, derives states, syncs `results` for linked done runs, and returns `project` status with `path`.
 
 `riel_clean` archives or removes `project.json` along with the rest of `.riel/`, resetting the project; `archive` of a single run leaves project state in place.

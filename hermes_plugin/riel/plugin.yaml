@@ -1,6 +1,6 @@
 name: riel
-version: 6.0.0
-description: "Riel — steering for long tasks: a project orders shapings (.riel/project.json), each shaping answers ONE question (.riel/shapings/slug.json), and each contract executes one shaping with typed gate evidence (.riel/runs/slug.json canonical JSON with a generated markdown view, executed in place — several may be active at once, slug selects one). Six typed tools, frozen gate commands, automatic proves coverage, evidence validity by command, scope by baseline, lifecycle transitions, the pre_verify gate, automatic session checks and the desktop chip. Riel explains and validates formats; it never authors them. No command line and no skills: the tools are the surface."
+version: 6.1.0
+description: "Riel — steering for long tasks: a project orders shapings (.riel/project.json, JSON only), each shaping answers ONE question as plain editable Markdown (.riel/shapings/slug.md, no shaping JSON), and each contract executes in place with typed gate evidence (.riel/runs/slug.json canonical JSON only — no view files are written to disk; the desktop chip renders the contract in memory on request — several may be active at once, slug selects one). Six typed tools, frozen gate commands, automatic proves coverage, evidence validity by command, scope by baseline, lifecycle transitions, the pre_verify gate, automatic session checks and the desktop chip. Riel explains and validates formats; it never authors them. No command line and no skills: the tools are the surface."
 author: Álvaro Lizama
 license: MIT
 homepage: https://github.com/alvarolizama/riel

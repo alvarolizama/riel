@@ -1,4 +1,4 @@
-"""Riel v6.0.0 engine — one stdlib file behind one JSON dispatch.
+"""Riel v6.1.0 engine — one stdlib file behind one JSON dispatch.
 
 Public surface:
 
@@ -6,15 +6,17 @@ Public surface:
     dispatch({"resource": "run"|"shape"|"project"|"note"|"clean",
               "action": "...", "args": {...}}, worktree) -> dict
 
-State is JSON (ground truth) plus an auto-generated Markdown view written in
-the same persistence pass:
+Storage layout (Riel v6.1.0):
 
-    .riel/runs/<slug>.json      format riel-run/v2     + <slug>.md
-    .riel/shapings/<slug>.json  format riel-shape/v4   + <slug>.md
-    .riel/project.json          format riel-project/v2 + project.md
+    .riel/runs/<slug>.json      format riel-run/v2 (JSON only, no .md on disk)
+    .riel/shapings/<slug>.md    editable Markdown shaping (no shaping .json)
+    .riel/project.json          format riel-project/v2 (JSON only, no .md)
     .riel/logs/E<N>.log         raw gate output
     .riel/archive/<ts>/...      backups / archived runs
     .riel/.run.lock             short fcntl.flock for writes only
+
+Run Markdown is rendered in memory on demand (`run status` with
+`include_markdown: true`) and never written to disk.
 
 CLI: python3 run.py --worktree DIR "JSON_REQUEST"  (one JSON line on stdout)
      python3 run.py --version
@@ -32,7 +34,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "6.0.0"
+VERSION = "6.1.0"
 
 RUN_FORMAT = "riel-run/v2"
 SHAPE_FORMAT = "riel-shape/v4"
@@ -192,16 +194,6 @@ def _read_json(path):
     except (OSError, ValueError) as exc:
         raise EngineError("cannot read {}: {}".format(path, exc))
     return data
-
-
-def _write_md_if_changed(path, text):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            if fh.read() == text:
-                return
-    except OSError:
-        pass
-    _atomic_write(path, text)
 
 
 def _placeholder_issues(prefix, value):
@@ -682,7 +674,6 @@ def _status_of(run_dict, git_info, include_todos=False, worktree=None):
         "lifecycle_reason": run.get("lifecycle_reason"),
         "superseded_by": run.get("superseded_by"),
         "path": ".riel/runs/{}.json".format(run.get("slug")),
-        "view": ".riel/runs/{}.md".format(run.get("slug")),
     }
     if include_todos:
         status["todos"] = todo_projection(run, status)
@@ -690,23 +681,24 @@ def _status_of(run_dict, git_info, include_todos=False, worktree=None):
 
 
 def _shaping_changed(worktree, shaping, saved_sha):
-    slug = None
+    path_rel = None
     if isinstance(shaping, dict):
-        slug = shaping.get("slug")
+        path_rel = shaping.get("path")
+        if not path_rel:
+            slug = shaping.get("slug")
+            if slug:
+                path_rel = ".riel/shapings/{}.md".format(slug)
     elif isinstance(shaping, str):
-        slug = shaping
-    if not slug or not worktree:
+        path_rel = shaping
+    if not path_rel or not worktree:
         return False
-    path = os.path.join(_shapings_dir(worktree), slug + ".json")
-    data = None
+    path = os.path.join(worktree, str(path_rel).replace("/", os.sep))
+    if not os.path.isfile(path):
+        return True
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
+        return _sha256_file(path) != saved_sha
+    except OSError:
         return True
-    if not isinstance(data, dict):
-        return True
-    return _sha256_text(_canonical_json(data)) != saved_sha
 
 
 def todo_projection(run, status):
@@ -963,21 +955,60 @@ def _validate_slug(slug):
 
 
 def _resolve_shaping_for_run(worktree, shaping):
-    """Return (shaping_ref_dict, sha) or raise; (None, None) if shaping falsy."""
+    """Return (shaping_ref_dict, sha256_of_md_file) or raise.
+
+    Accepts:
+    - slug of `.riel/shapings/<slug>.md` (priority over worktree paths),
+    - relative `.md` context file inside the worktree,
+    - dict with a `slug` key holding either form.
+    (None, None) if shaping is falsy.
+    """
     if not shaping:
         return None, None
     if isinstance(shaping, dict):
-        slug = shaping.get("slug")
+        value = shaping.get("slug")
     else:
-        slug = shaping
-    if not isinstance(slug, str) or not slug.strip():
-        raise EngineError("shaping must be a slug string or {slug: ...}")
-    slug = slug.strip()
-    path = os.path.join(_shapings_dir(worktree), slug + ".json")
-    data = _read_json(path)
-    if not data or not isinstance(data, dict):
-        raise EngineError("shaping '{}' not found at .riel/shapings/{}.json".format(slug, slug))
-    return ({"id": data.get("id"), "slug": slug}, _sha256_text(_canonical_json(data)))
+        value = shaping
+    if not isinstance(value, str) or not value.strip():
+        raise EngineError("shaping must be a slug, a relative .md path, or {slug: ...}")
+    value = value.strip()
+    shapings_dir = _shapings_dir(worktree)
+    slug_path = os.path.join(shapings_dir, value + ".md")
+    if os.path.isfile(slug_path):
+        try:
+            with open(slug_path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            raise EngineError("cannot read shaping '{}': {}".format(value, exc))
+        parsed = parse_shaping_markdown(text, value)
+        return ({"slug": value, "path": ".riel/shapings/{}.md".format(value),
+                 "id": parsed.get("id")}, _sha256_file(slug_path))
+    norm = value.replace("\\", "/")
+    if norm.endswith(".md"):
+        if norm.startswith("/") or os.path.isabs(norm):
+            raise EngineError("shaping path must stay inside the worktree: {}".format(value))
+        base = os.path.realpath(worktree)
+        target = os.path.realpath(os.path.join(worktree, norm.replace("/", os.sep)))
+        rel = os.path.relpath(target, base)
+        if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+            raise EngineError("shaping path must stay inside the worktree: {}".format(value))
+        if not os.path.isfile(target):
+            raise EngineError("shaping '{}' not found at .riel/shapings/{}.md or as worktree file {}".format(
+                value, value, value))
+        if norm.startswith(".riel/shapings/") and norm.count("/") == 2:
+            stem = os.path.basename(norm)[:-3]
+            try:
+                with open(target, "r", encoding="utf-8") as fh:
+                    text = fh.read()
+            except OSError as exc:
+                raise EngineError("cannot read shaping '{}': {}".format(value, exc))
+            parsed = parse_shaping_markdown(text, stem)
+            return ({"slug": stem, "path": norm, "id": parsed.get("id")},
+                    _sha256_file(target))
+        return ({"slug": norm, "path": norm, "id": None}, _sha256_file(target))
+    raise EngineError(
+        "shaping '{}' not found at .riel/shapings/{}.md nor as a worktree .md file".format(
+            value, value))
 
 
 def _build_run_from_spec(worktree, slug, spec, activate, warnings=None):
@@ -1048,9 +1079,21 @@ def _validate_spec_for_run(worktree, spec):
             issues.append("run needs at least one gate")
     if spec.get("shaping"):
         try:
-            _resolve_shaping_for_run(worktree, spec.get("shaping"))
+            ref, _sha = _resolve_shaping_for_run(worktree, spec.get("shaping"))
         except EngineError as exc:
             issues.append(str(exc))
+        else:
+            if ref and str(ref.get("path") or "").startswith(".riel/shapings/"):
+                spath = os.path.join(worktree, str(ref["path"]).replace("/", os.sep))
+                try:
+                    with open(spath, "r", encoding="utf-8") as fh:
+                        sdata = parse_shaping_markdown(fh.read(), ref.get("slug"))
+                except OSError as exc:
+                    issues.append("cannot read shaping '{}': {}".format(ref.get("slug"), exc))
+                else:
+                    s_issues, s_warn = _validate_shape_dict(worktree, sdata)
+                    issues.extend(s_issues)
+                    warnings.extend(s_warn)
     return issues, warnings
 
 
@@ -1091,13 +1134,23 @@ def _validate_run_dict(worktree, run):
             issues.append(str(exc))
     shaping = run.get("shaping")
     if shaping:
-        slug = shaping.get("slug") if isinstance(shaping, dict) else shaping
-        path = os.path.join(_shapings_dir(worktree), str(slug) + ".json")
-        if not os.path.isfile(path):
-            issues.append("bound shaping '{}' not found at .riel/shapings/{}.json".format(slug, slug))
+        if isinstance(shaping, dict) and shaping.get("path"):
+            spath_rel = str(shaping.get("path"))
+            sslug = shaping.get("slug")
         else:
-            sdata = _read_json(path)
-            if isinstance(sdata, dict):
+            sslug = shaping.get("slug") if isinstance(shaping, dict) else shaping
+            spath_rel = ".riel/shapings/{}.md".format(sslug)
+        in_shapings = spath_rel.startswith(".riel/shapings/")
+        spath = os.path.join(worktree, spath_rel.replace("/", os.sep))
+        if not os.path.isfile(spath):
+            issues.append("bound shaping '{}' not found at {}".format(sslug, spath_rel))
+        elif in_shapings:
+            try:
+                with open(spath, "r", encoding="utf-8") as fh:
+                    sdata = parse_shaping_markdown(fh.read(), sslug)
+            except OSError as exc:
+                issues.append("cannot read shaping '{}': {}".format(sslug, exc))
+            else:
                 s_issues, s_warn = _validate_shape_dict(worktree, sdata)
                 issues.extend(s_issues)
                 warnings.extend(s_warn)
@@ -1188,9 +1241,9 @@ def _validate_project_dict(worktree, project):
                 issues.append("node {} depends_on unknown node '{}'".format(n.get("id"), d))
         shp = n.get("shaping")
         if shp:
-            spath = os.path.join(_shapings_dir(worktree), str(shp) + ".json")
+            spath = os.path.join(_shapings_dir(worktree), str(shp) + ".md")
             if not os.path.isfile(spath):
-                issues.append("node {} shaping '{}' not found at .riel/shapings/{}.json".format(
+                issues.append("node {} shaping '{}' not found at .riel/shapings/{}.md".format(
                     n.get("id"), shp, shp))
     try:
         _topo_sort_check([{"id": n["id"], "depends_on": n.get("depends_on") or []} for n in nodes])
@@ -1203,7 +1256,7 @@ def _validate_project_dict(worktree, project):
 
 def _render_run_md(run):
     slug = run.get("slug")
-    lines = ["<!-- Generated by Riel v6 from {}.json — do not edit by hand; use riel_run update -->".format(slug), ""]
+    lines = ["<!-- Rendered in memory by Riel — view only; edit via riel_run update -->", ""]
     lines.append("# Run: {} ({})".format(run.get("title") or slug, slug))
     lines.append("")
     lines.append("- lifecycle: `{}`".format(run.get("lifecycle")))
@@ -1301,7 +1354,14 @@ def _render_run_md(run):
         if row.get("partial"):
             flag += ", partial"
         valid = row_valid.get(row.get("id"))
-        state = "valid" if valid else "superseded-by-command-change"
+        if valid:
+            state = "valid"
+        elif row.get("partial"):
+            state = "partial (not counted)"
+        elif row.get("exit_code") != 0:
+            state = "failed (not counted)"
+        else:
+            state = "superseded-by-command-change"
         lines.append("- {} rev={} {} [{}] gates: {} — claims: {} — command: `{}`".format(
             row.get("id"), row.get("rev"), flag, state,
             ", ".join(row.get("gates") or []), ", ".join(row.get("claims") or []) or "(none)",
@@ -1335,109 +1395,202 @@ def _render_run_md(run):
     return "\n".join(lines)
 
 
-def _render_shape_md(shape):
-    slug = shape.get("slug")
-    lines = ["<!-- Generated by Riel v6 from {}.json — do not edit by hand; use riel_shape update -->".format(slug), ""]
-    lines.append("# Shaping: {} ({})".format(slug, shape.get("id") or ""))
+_SHAPE_SECTION_ALIASES = {
+    "question": "question",
+    "answer": "answer",
+    "findings": "findings",
+    "not wanted": "not_wanted",
+    "not_wanted": "not_wanted",
+    "decisions": "decisions",
+    "open": "open",
+}
+
+
+def render_shaping_markdown(shape):
+    """Canonical editable Markdown for a shaping dict (exact round-trip)."""
+    slug = str(shape.get("slug") or "")
+    shape_id = str(shape.get("id") or "")
+    lines = ["<!-- riel-shape id:{} -->".format(shape_id), ""]
+    lines.append("# Shaping: {}".format(slug))
     lines.append("")
     lines.append("## Question")
     lines.append("")
-    lines.append(shape.get("question") or "")
+    lines.append(str(shape.get("question") or "").strip())
     lines.append("")
     lines.append("## Answer")
     lines.append("")
-    lines.append(shape.get("answer") or "")
+    lines.append(str(shape.get("answer") or "").strip())
     lines.append("")
-    if shape.get("decided_by"):
-        lines.append("decided_by: {}".format(shape.get("decided_by")))
+    decided_by = str(shape.get("decided_by") or "").strip()
+    if decided_by:
+        lines.append("- decided_by: {}".format(decided_by))
         lines.append("")
     lines.append("## Findings")
     lines.append("")
-    if not shape.get("findings"):
-        lines.append("(none)")
     for f in shape.get("findings") or []:
-        lines.append("### {} — {}".format(f.get("id"), f.get("title") or ""))
-        if f.get("source"):
-            lines.append("source: `{}`".format(f.get("source")))
-        if f.get("body"):
+        fid = str(f.get("id") or "").strip() or "F1"
+        title = str(f.get("title") or "").strip()
+        lines.append("### {} — {}".format(fid, title) if title else "### {}".format(fid))
+        lines.append("")
+        body = str(f.get("body") or "").strip()
+        if body:
+            lines.append(body)
             lines.append("")
-            lines.append(str(f.get("body")))
+        source = str(f.get("source") or "").strip()
+        if source:
+            lines.append("- source: {}".format(source))
+            lines.append("")
+    for heading, key in (("## Not wanted", "not_wanted"),
+                         ("## Decisions", "decisions"),
+                         ("## Open", "open")):
+        items = [str(x).strip() for x in (shape.get(key) or []) if str(x).strip()]
+        if not items:
+            continue
+        lines.append(heading)
         lines.append("")
-    lines.append("## Not wanted")
-    lines.append("")
-    for item in shape.get("not_wanted") or []:
-        lines.append("- {}".format(item))
-    lines.append("")
-    lines.append("## Decisions")
-    lines.append("")
-    for item in shape.get("decisions") or []:
-        lines.append("- {}".format(item))
-    lines.append("")
-    lines.append("## Open")
-    lines.append("")
-    for item in shape.get("open") or []:
-        lines.append("- {}".format(item))
-    lines.append("")
-    return "\n".join(lines)
+        for item in items:
+            lines.append("- {}".format(item))
+        lines.append("")
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines) + "\n"
 
 
-def _render_project_md(project, nodes_status=None):
-    lines = ["<!-- Generated by Riel v6 from project.json — do not edit by hand; use riel_project update -->", ""]
-    lines.append("# Project: {}".format(project.get("title") or ""))
-    lines.append("")
-    if nodes_status is not None:
-        lines.append("- done: {}".format("yes" if nodes_status.get("done") else "no"))
-        lines.append("- next: {}".format(nodes_status.get("next")))
-        lines.append("")
-    lines.append("## Nodes")
-    lines.append("")
-    status_by_id = {n["id"]: n for n in (nodes_status or {}).get("nodes", [])}
-    for node in project.get("nodes") or []:
-        info = status_by_id.get(node["id"], {})
-        lines.append("- {} — {} — status: {} — shaping: {} — depends_on: {} — run: {}".format(
-            node["id"], node.get("title"), info.get("status", "pending"),
-            node.get("shaping") or "(none)",
-            ", ".join(node.get("depends_on") or []) or "(none)",
-            info.get("run") or node.get("run") or "(none)"))
-        if node.get("question"):
-            lines.append("  - question: {}".format(node["question"]))
-    lines.append("")
-    results = project.get("results") or {}
-    if results:
-        lines.append("## Results")
-        lines.append("")
-        for nid in sorted(results):
-            r = results[nid]
-            lines.append("- {}: outcome={} run={} by={} at={}".format(
-                nid, r.get("outcome"), r.get("run"), r.get("by"), r.get("at")))
-        lines.append("")
-    return "\n".join(lines)
+def parse_shaping_markdown(text, slug):
+    """Tolerant parser for `.riel/shapings/<slug>.md` (hand-edited allowed)."""
+    text = text or ""
+    m = re.search(r"<!--\s*riel-shape\s+id:([^\s>]+)\s*-->", text)
+    if m and m.group(1).strip():
+        shape_id = m.group(1).strip()
+    else:
+        shape_id = "shp_" + hashlib.sha256(str(slug).encode("utf-8")).hexdigest()[:8]
+    cleaned = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    sections = {}
+    current = None
+    for raw in cleaned.splitlines():
+        line = raw.rstrip("\r")
+        hm = re.match(r"^\s*##\s+(.+?)\s*$", line)
+        if hm:
+            key = _SHAPE_SECTION_ALIASES.get(hm.group(1).strip().lower())
+            current = key if key else "_ignore"
+            if key:
+                sections.setdefault(key, [])
+            continue
+        if current and current != "_ignore":
+            sections[current].append(line)
+
+    def _clean_block(key):
+        block = list(sections.get(key) or [])
+        while block and not block[0].strip():
+            block.pop(0)
+        while block and not block[-1].strip():
+            block.pop()
+        return block
+
+    question = "\n".join(_clean_block("question")).strip()
+    answer_lines = []
+    decided_by = ""
+    for line in _clean_block("answer"):
+        dm = re.match(r"^\s*-?\s*decided_by\s*:\s*(.*)$", line, flags=re.I)
+        if dm:
+            if not decided_by:
+                decided_by = dm.group(1).strip()
+            continue
+        answer_lines.append(line)
+    while answer_lines and not answer_lines[0].strip():
+        answer_lines.pop(0)
+    while answer_lines and not answer_lines[-1].strip():
+        answer_lines.pop()
+    answer = "\n".join(answer_lines).strip()
+
+    findings = []
+
+    def _finalize(cur):
+        if cur is None:
+            return
+        body_lines = cur["body_lines"]
+        while body_lines and not body_lines[0].strip():
+            body_lines.pop(0)
+        while body_lines and not body_lines[-1].strip():
+            body_lines.pop()
+        findings.append({
+            "id": cur["id"],
+            "title": cur["title"],
+            "body": "\n".join(body_lines).strip(),
+            "source": cur["source"],
+        })
+
+    cur = None
+    for line in sections.get("findings") or []:
+        hm = re.match(r"^\s*###\s+(.*?)\s*$", line)
+        if hm:
+            _finalize(cur)
+            rest = hm.group(1).strip()
+            mf = re.match(r"^F(\d+)(?:\s*[—–\-:]\s*|\s+|$)(.*)$", rest)
+            if mf:
+                fid = "F" + mf.group(1)
+                title = mf.group(2).strip()
+            else:
+                fid = "F{}".format(len(findings) + 1)
+                title = rest
+            cur = {"id": fid, "title": title, "body_lines": [], "source": ""}
+            continue
+        if cur is None:
+            continue
+        sm = re.match(r"^\s*(?:-\s*)?source\s*:\s*(.*?)\s*$", line, flags=re.I)
+        if sm:
+            val = sm.group(1).strip()
+            if len(val) >= 2 and val.startswith("`") and val.endswith("`"):
+                val = val[1:-1].strip()
+            if val and not cur["source"]:
+                cur["source"] = val
+            continue
+        if re.match(r"^\s*[-*]\s+", line):
+            continue
+        cur["body_lines"].append(line)
+    _finalize(cur)
+
+    def _bullets(key):
+        out = []
+        for line in sections.get(key) or []:
+            bm = re.match(r"^\s*[-*]\s+(.*?)\s*$", line)
+            if bm and bm.group(1).strip():
+                out.append(bm.group(1).strip())
+        return out
+
+    return {
+        "id": shape_id,
+        "slug": slug,
+        "question": question,
+        "answer": answer,
+        "decided_by": decided_by,
+        "findings": findings,
+        "not_wanted": _bullets("not_wanted"),
+        "decisions": _bullets("decisions"),
+        "open": _bullets("open"),
+    }
 
 
 def _save_run(worktree, run):
-    """Persist run JSON + md view atomically (caller holds or doesn't lock)."""
+    """Persist run JSON atomically (runs are JSON-only; no .md is written)."""
     run = _normalize_meta(run)
     runs_dir = _runs_dir(worktree)
     json_path = os.path.join(runs_dir, run["slug"] + ".json")
-    md_path = os.path.join(runs_dir, run["slug"] + ".md")
     _atomic_write(json_path, json.dumps(run, ensure_ascii=False, indent=2) + "\n")
-    _write_md_if_changed(md_path, _render_run_md(run))
 
 
 def _save_shape(worktree, shape):
+    """Persist the editable shaping Markdown (shapings are .md-only)."""
     shapings_dir = _shapings_dir(worktree)
-    json_path = os.path.join(shapings_dir, shape["slug"] + ".json")
     md_path = os.path.join(shapings_dir, shape["slug"] + ".md")
-    _atomic_write(json_path, json.dumps(shape, ensure_ascii=False, indent=2) + "\n")
-    _write_md_if_changed(md_path, _render_shape_md(shape))
+    _atomic_write(md_path, render_shaping_markdown(shape))
 
 
 def _save_project(worktree, project, nodes_status=None):
+    """Persist project JSON atomically (project.md is never written)."""
     root = _riel_root(worktree)
     json_path = os.path.join(root, "project.json")
-    md_path = os.path.join(root, "project.md")
     _atomic_write(json_path, json.dumps(project, ensure_ascii=False, indent=2) + "\n")
-    _write_md_if_changed(md_path, _render_project_md(project, nodes_status))
 
 
 def _list_run_slugs(worktree):
@@ -1730,6 +1883,38 @@ def _shape_spec_from_args(args, existing=None):
     return base
 
 
+def _shape_md_path(worktree, slug):
+    return os.path.join(_shapings_dir(worktree), slug + ".md")
+
+
+def _read_shape_md(worktree, slug):
+    path = _shape_md_path(worktree, slug)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        raise EngineError("shaping '{}' not found at .riel/shapings/{}.md".format(slug, slug))
+    except OSError as exc:
+        raise EngineError("cannot read shaping '{}': {}".format(slug, exc))
+    return text, path
+
+
+def _shape_response_dict(worktree, parsed, slug):
+    path_rel = ".riel/shapings/{}.md".format(slug)
+    mtime = None
+    try:
+        mtime = os.path.getmtime(_shape_md_path(worktree, slug))
+    except OSError:
+        mtime = _now()
+    shape = dict(parsed)
+    shape["slug"] = slug
+    shape["format"] = SHAPE_FORMAT
+    shape["path"] = path_rel
+    shape["created_at"] = mtime
+    shape["updated_at"] = mtime
+    return shape
+
+
 def _run_shape(worktree, action, args):
     if action not in SHAPE_ACTIONS:
         raise EngineError("unknown shape action '{}' — accepted: {}".format(
@@ -1739,23 +1924,27 @@ def _run_shape(worktree, action, args):
         sdir = _shapings_dir(worktree)
         if os.path.isdir(sdir):
             for f in sorted(os.listdir(sdir)):
-                if not f.endswith(".json") or f.startswith("."):
+                if not f.endswith(".md") or f.startswith("."):
+                    continue
+                fpath = os.path.join(sdir, f)
+                if not os.path.isfile(fpath):
                     continue
                 try:
-                    data = _read_json(os.path.join(sdir, f))
-                except EngineError:
-                    continue
-                if not isinstance(data, dict):
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                    data = parse_shaping_markdown(text, f[:-3])
+                    mtime = os.path.getmtime(fpath)
+                except (OSError, EngineError):
                     continue
                 shapes.append({
-                    "slug": data.get("slug") or f[:-5],
+                    "slug": f[:-3],
                     "id": data.get("id"),
                     "question": data.get("question"),
                     "answer": data.get("answer"),
                     "decided_by": data.get("decided_by"),
                     "findings_count": len(data.get("findings") or []),
                     "open_count": len(data.get("open") or []),
-                    "updated_at": data.get("updated_at"),
+                    "updated_at": mtime,
                 })
         return {"ok": True, "shapes": shapes}
 
@@ -1765,10 +1954,17 @@ def _run_shape(worktree, action, args):
             spec = _shape_spec_from_args(args)
             slug = slug_in or _derive_slug(str(spec.get("question") or ""))
             slug = _validate_slug(slug)
-            path = os.path.join(_shapings_dir(worktree), slug + ".json")
-            existing = _read_json(path)
-            if existing is not None and not args.get("force"):
-                raise EngineError("shaping '{}' already exists — pass force=true to overwrite".format(slug))
+            md_path = _shape_md_path(worktree, slug)
+            existing = None
+            if os.path.isfile(md_path):
+                if not args.get("force"):
+                    raise EngineError(
+                        "shaping '{}' already exists — pass force=true to overwrite".format(slug))
+                try:
+                    with open(md_path, "r", encoding="utf-8") as fh:
+                        existing = parse_shaping_markdown(fh.read(), slug)
+                except OSError:
+                    existing = None
             question = str(spec.get("question") or "").strip()
             answer = str(spec.get("answer") or "").strip()
             if not question:
@@ -1788,25 +1984,21 @@ def _run_shape(worktree, action, args):
                 "not_wanted": _str_list(spec.get("not_wanted")),
                 "decisions": _str_list(spec.get("decisions")),
                 "open": _str_list(spec.get("open")),
-                "created_at": (existing.get("created_at") if isinstance(existing, dict)
-                               else _now()),
-                "updated_at": _now(),
             }
             issues, warnings = _validate_shape_dict(worktree, shape)
             if issues:
                 raise EngineError("invalid shaping: " + "; ".join(issues))
             with _Locked(worktree):
                 _save_shape(worktree, shape)
-            return {"ok": True, "shape": shape, "valid": True, "warnings": warnings}
+            out = _shape_response_dict(worktree, shape, slug)
+            return {"ok": True, "shape": out, "valid": True, "warnings": warnings}
         slug = slug_in
         if not slug:
             raise EngineError("shape update requires slug")
         slug = _validate_slug(slug)
-        path = os.path.join(_shapings_dir(worktree), slug + ".json")
         with _Locked(worktree):
-            existing = _read_json(path)
-            if not isinstance(existing, dict):
-                raise EngineError("shaping '{}' not found at .riel/shapings/{}.json".format(slug, slug))
+            text, _path = _read_shape_md(worktree, slug)
+            existing = parse_shaping_markdown(text, slug)
             spec = _shape_spec_from_args(args, existing)
             shape = dict(existing)
             for key in ("question", "answer"):
@@ -1825,30 +2017,27 @@ def _run_shape(worktree, action, args):
             shape["id"] = existing.get("id")
             shape["slug"] = slug
             shape["format"] = SHAPE_FORMAT
-            shape["created_at"] = existing.get("created_at")
-            shape["updated_at"] = _now()
             issues, warnings = _validate_shape_dict(worktree, shape)
             if issues and not args.get("allow_invalid"):
                 raise EngineError("invalid shaping: " + "; ".join(issues))
             _save_shape(worktree, shape)
-        return {"ok": True, "shape": shape, "valid": not issues, "warnings": warnings,
+            out = _shape_response_dict(worktree, shape, slug)
+        return {"ok": True, "shape": out, "valid": not issues, "warnings": warnings,
                 "issues": issues}
 
     slug = args.get("slug") or args.get("file")
     if not slug:
         raise EngineError("shape {} requires slug".format(action))
     slug = _validate_slug(slug)
-    path = os.path.join(_shapings_dir(worktree), slug + ".json")
-    shape = _read_json(path)
-    if not isinstance(shape, dict):
-        raise EngineError("shaping '{}' not found at .riel/shapings/{}.json".format(slug, slug))
-    issues, warnings = _validate_shape_dict(worktree, shape)
+    text, _path = _read_shape_md(worktree, slug)
+    parsed = parse_shaping_markdown(text, slug)
+    issues, warnings = _validate_shape_dict(worktree, parsed)
     res = {"ok": True, "valid": not issues, "issues": issues, "warnings": warnings}
     if action == "status":
         res.update({
-            "shape": shape,
-            "path": ".riel/shapings/{}.json".format(slug),
-            "view": ".riel/shapings/{}.md".format(slug),
+            "shape": _shape_response_dict(worktree, parsed, slug),
+            "path": ".riel/shapings/{}.md".format(slug),
+            "markdown": text,
         })
     return res
 
@@ -1858,10 +2047,11 @@ def _new_shaping_id(worktree):
     sdir = _shapings_dir(worktree)
     if os.path.isdir(sdir):
         for f in os.listdir(sdir):
-            if f.endswith(".json"):
+            if f.endswith(".md"):
                 try:
-                    data = _read_json(os.path.join(sdir, f))
-                except EngineError:
+                    with open(os.path.join(sdir, f), "r", encoding="utf-8") as fh:
+                        data = parse_shaping_markdown(fh.read(), f[:-3])
+                except (OSError, EngineError):
                     continue
                 if isinstance(data, dict) and data.get("id"):
                     existing.add(data["id"])
@@ -1921,9 +2111,9 @@ def _project_validate_nodes(worktree, nodes):
                 issues.append("node {} depends_on unknown node '{}'".format(n["id"], d))
         shp = n.get("shaping")
         if shp:
-            spath = os.path.join(_shapings_dir(worktree), str(shp) + ".json")
+            spath = os.path.join(_shapings_dir(worktree), str(shp) + ".md")
             if not os.path.isfile(spath):
-                issues.append("node {} shaping '{}' not found at .riel/shapings/{}.json".format(
+                issues.append("node {} shaping '{}' not found at .riel/shapings/{}.md".format(
                     n["id"], shp, shp))
     try:
         _topo_sort_check([{"id": n["id"], "depends_on": n["depends_on"]} for n in nodes])
@@ -2063,7 +2253,6 @@ def _project_status_block(worktree):
         "next": next_id,
         "nodes": nodes_out,
         "path": ".riel/project.json",
-        "view": ".riel/project.md",
     }
 
 
@@ -2101,7 +2290,7 @@ def _run_project(worktree, action, args):
         block = _project_status_block(worktree)
         return {"ok": True, "project": {
             "title": block["title"], "done": block["done"], "next": block["next"],
-            "nodes": block["nodes"], "path": block["path"], "view": block["view"]}}
+            "nodes": block["nodes"], "path": block["path"]}}
     if action == "update":
         spec = args.get("spec") if isinstance(args.get("spec"), dict) else {}
         title = args.get("title") if args.get("title") is not None else spec.get("title")
@@ -2127,7 +2316,7 @@ def _run_project(worktree, action, args):
         block = _project_status_block(worktree)
         return {"ok": True, "project": {
             "title": block["title"], "done": block["done"], "next": block["next"],
-            "nodes": block["nodes"], "path": block["path"], "view": block["view"]}}
+            "nodes": block["nodes"], "path": block["path"]}}
     if action == "validate":
         spec = args.get("spec")
         if isinstance(spec, dict) and spec.get("nodes") is not None:
@@ -2147,7 +2336,7 @@ def _run_project(worktree, action, args):
     block = _project_status_block(worktree)
     return {"ok": True, "project": {
         "title": block["title"], "done": block["done"], "next": block["next"],
-        "nodes": block["nodes"], "path": block["path"], "view": block["view"]}}
+        "nodes": block["nodes"], "path": block["path"]}}
 
 
 # ------------------------------------------------------ note actions -----
@@ -2629,10 +2818,15 @@ def _run_actions(worktree, action, args):
 
     if action == "status":
         include_todos = bool(args.get("include_todos", False))
+        include_markdown = args.get("include_markdown") is True
         slug = args.get("slug") or args.get("run")
         git_info = _git_state(worktree)
         run = _load_run(worktree, slug)
-        return {"ok": True, "contract": _status_of(run, git_info, include_todos=include_todos, worktree=worktree)}
+        res = {"ok": True, "contract": _status_of(run, git_info, include_todos=include_todos,
+                                                  worktree=worktree)}
+        if include_markdown:
+            res["markdown"] = _render_run_md(run)
+        return res
 
     if action == "create":
         spec = args.get("spec")
@@ -2666,8 +2860,7 @@ def _run_actions(worktree, action, args):
             _parse_project_results_sync(worktree)
             status = _status_of(run, _git_state(worktree), bool(args.get("include_todos")), worktree)
         return {"ok": True, "contract": status, "warnings": warnings,
-                "path": ".riel/runs/{}.json".format(slug),
-                "view": ".riel/runs/{}.md".format(slug)}
+                "path": ".riel/runs/{}.json".format(slug)}
 
     if action == "validate":
         spec = args.get("spec")

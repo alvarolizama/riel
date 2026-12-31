@@ -7,6 +7,8 @@ create -> note gates without command/claims -> done, red gate, pre_verify
 nudges, open/close question, clean archive/force.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -18,10 +20,22 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+DASHBOARD = REPO / "hermes_plugin" / "riel" / "dashboard"
 
 sys.path.insert(0, str(REPO))
 
 from hermes_plugin.riel import hooks, tools  # noqa: E402
+
+
+def load_module(name, path):
+    """Load a module from an arbitrary path (no package import)."""
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    if spec is None:  # pragma: no cover - SourceFileLoader always yields a spec
+        raise RuntimeError(f"could not build a module spec for {path}")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 
 def run_spec(phase_count=1, cmd="true"):
@@ -59,6 +73,9 @@ class IntegrationTest(unittest.TestCase):
         if not engine_file.is_file():
             raise unittest.SkipTest("the bundled engine is not present")
         tools._ENGINE["module"] = None  # always load the real engine from disk
+        cls.ledger_status = load_module(
+            "riel_dashboard_ledger_status_v61", DASHBOARD / "ledger_status.py")
+        cls.ledger_status.tools._ENGINE["module"] = None  # real engine on disk
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="riel-integration-v6-")
@@ -100,8 +117,12 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(contract["gates"], {"G1": "pending", "G2": "pending"})
         self.assertEqual(contract["claims"], {"P1": "open", "P2": "open"})
         self.assertNotIn("todos", contract)
+        self.assertNotIn("view", contract)
+        self.assertNotIn("view", created)
         self.assertTrue((Path(self.tmp) / ".riel" / "runs" / "flow.json").is_file())
-        self.assertTrue((Path(self.tmp) / ".riel" / "runs" / "flow.md").is_file())
+        self.assertFalse(
+            (Path(self.tmp) / ".riel" / "runs" / "flow.md").exists(),
+            "v6.1 writes runs as canonical .json only — no .md view on disk")
 
         first = self.call("riel_note", {"gates": ["G1"], "slug": "flow"})
         self.assertTrue(first["ok"], first)
@@ -224,6 +245,102 @@ class IntegrationTest(unittest.TestCase):
         listing = self.call("riel_run", {"verb": "list"})
         self.assertTrue(listing["ok"], listing)
         self.assertEqual(listing["contracts"], [])
+
+    def test_shape_create_writes_md_only_and_manual_edit_is_read_live(self):
+        """v6.1: shapings are ONE editable `.md`; no `.json` exists for them."""
+        created = self.call("riel_shape", {
+            "verb": "create", "slug": "shapeflow",
+            "spec": {
+                "question": "¿Se guarda el shaping como .md editable?",
+                "answer": "Respuesta original",
+                "decided_by": "owner",
+                "findings": [{
+                    "id": "F1", "title": "Hallazgo",
+                    "body": "cuerpo del hallazgo",
+                    "source": "src/app.py:1-2",
+                }],
+            },
+        })
+        self.assertTrue(created["ok"], created)
+        md_path = Path(self.tmp) / ".riel" / "shapings" / "shapeflow.md"
+        json_path = Path(self.tmp) / ".riel" / "shapings" / "shapeflow.json"
+        self.assertTrue(md_path.is_file(),
+                        "a shaping lives in .riel/shapings/<slug>.md")
+        self.assertFalse(json_path.exists(),
+                         "v6.1 writes NO .json for shapings")
+        self.assertEqual(created["shape"]["path"], ".riel/shapings/shapeflow.md")
+        self.assertNotIn("view", created)
+
+        # Edit the .md by hand: validate and status read it live from disk.
+        text = md_path.read_text(encoding="utf-8")
+        self.assertIn("Respuesta original", text)
+        md_path.write_text(
+            text.replace("Respuesta original", "Respuesta editada a mano"),
+            encoding="utf-8")
+
+        validated = self.call("riel_shape", {"verb": "validate", "slug": "shapeflow"})
+        self.assertTrue(validated["ok"], validated)
+        self.assertTrue(validated["valid"], validated)
+
+        status = self.call("riel_shape", {"verb": "status", "slug": "shapeflow"})
+        self.assertTrue(status["ok"], status)
+        self.assertEqual(status["path"], ".riel/shapings/shapeflow.md")
+        self.assertNotIn("view", status)
+        self.assertEqual(status["markdown"], md_path.read_text(encoding="utf-8"))
+        self.assertIn("Respuesta editada a mano", status["markdown"])
+        self.assertNotIn("Respuesta original", status["markdown"])
+        self.assertIn("Respuesta editada a mano", status["shape"]["answer"])
+        self.assertFalse(json_path.exists())
+
+    def test_chip_read_run_renders_markdown_without_any_md_file(self):
+        """The chip gets the markdown from the engine — no `.md` on disk."""
+        created = self.call("riel_run", {
+            "verb": "create", "slug": "chip", "spec": run_spec(),
+        })
+        self.assertTrue(created["ok"], created)
+        runs_dir = Path(self.tmp) / ".riel" / "runs"
+        self.assertTrue((runs_dir / "chip.json").is_file())
+        self.assertFalse((runs_dir / "chip.md").exists())
+
+        report = self.ledger_status.read_run(self.tmp, "chip")
+        self.assertFalse((runs_dir / "chip.md").exists(),
+                         "reading the chip must never write a .md view")
+        self.assertTrue(report["present"], report)
+        self.assertIsInstance(report["markdown"], str)
+        self.assertTrue(report["markdown"].strip())
+        self.assertIn("Integration flow", report["markdown"])
+        self.assertIn("Integration flow objective", report["markdown"])
+        self.assertEqual(report["chars"], len(report["markdown"]))
+        self.assertEqual(report["status"]["slug"], "chip")
+        self.assertEqual(report["status"]["lifecycle"], "active")
+        self.assertNotIn("view", report["status"])
+
+    def test_chip_read_run_ignores_a_decoy_md_and_tracks_the_engine_state(self):
+        """A garbage `.md` bait is never read; the engine's render is."""
+        created = self.call("riel_run", {
+            "verb": "create", "slug": "chips", "spec": run_spec(),
+        })
+        self.assertTrue(created["ok"], created)
+        noted = self.call("riel_note", {"slug": "chips", "gates": ["G1"]})
+        self.assertTrue(noted["passed"], noted)
+        runs_dir = Path(self.tmp) / ".riel" / "runs"
+        self.assertTrue((runs_dir / "chips.json").is_file())
+        self.assertFalse((runs_dir / "chips.md").exists())
+        (runs_dir / "chips.md").write_text("BAIT GARBAGE\n", encoding="utf-8")
+
+        report = self.ledger_status.read_run(self.tmp, "chips")
+        self.assertTrue(report["present"], report)
+        self.assertNotIn("BAIT GARBAGE", report["markdown"])
+        self.assertIn("Integration flow objective", report["markdown"])
+        self.assertEqual(report["chars"], len(report["markdown"]))
+        self.assertTrue(report["status"]["done"])
+        self.assertEqual(report["status"]["lifecycle"], "done")
+        self.assertNotIn("view", report["status"])
+
+        absent = self.ledger_status.read_run(self.tmp, "no-such-run")
+        self.assertFalse(absent["present"])
+        self.assertEqual(absent["markdown"], "")
+        self.assertIsNone(absent["status"])
 
     def test_clean_force_deletes_without_writing_a_new_archive(self):
         created = self.call("riel_run", {

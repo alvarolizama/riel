@@ -1,5 +1,15 @@
 # Riel v6 — Contrato vinculante de implementación (v6.0.0)
 
+> **Nota de override (Riel v6.1.0):** este documento de v6.0.0 sigue siendo vinculante en
+> semántica (`dispatch`, las 6 tools, `proves`, validez de evidencia por comando, lifecycle,
+> `close` con `answer`, scope por baseline y hooks), pero **el layout de almacenamiento, la
+> versión y las llaves de ruta se actualizaron a 6.1.0** en
+> [`specs/v6.1-layout.md`](v6.1-layout.md). En 6.1.0: los runs son sólo `.riel/runs/<slug>.json`
+> (sin `.md` de vista en disco), el proyecto es sólo `.riel/project.json` (sin `.md` de vista),
+> los shapings viven sólo en `.riel/shapings/<slug>.md` editable (sin shaping `.json`), y la
+> llave `view` ya no se devuelve en las respuestas (se usa `path`; `shape status` añade
+> `markdown`). Donde este archivo diga `6.0.0`, vista `.md` o `view`, manda `v6.1-layout.md`.
+
 Este archivo es la fuente única de verdad para construir Riel **v6.0.0** en `main` con corte
 limpio respecto a v5. Los tres frentes en paralelo (Motor, Plugin/tools/hooks y Documentación)
 se apegan a EXACTAMENTE este contrato: mismas llaves, mismos nombres de acción, misma semántica.

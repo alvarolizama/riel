@@ -1,16 +1,16 @@
 # Spec 3 — The Hermes plugin package
 
-Riel 6.0.0 ships as one installed copy of `hermes_plugin/riel/`. The package contains its prose (`guide/`), the stdlib engine (`engine/run.py`), JSON reference templates (`templates/*.spec.json`), typed handlers, the `pre_verify` hook, settings, slash command, dashboard routes and desktop chip. There are no external guides, package symlinks, root skills, PATH entries or generated build copies.
+Riel 6.1.0 ships as one installed copy of `hermes_plugin/riel/`. The package contains its prose (`guide/`), the stdlib engine (`engine/run.py`), JSON reference templates (`templates/*.spec.json`), typed handlers, the `pre_verify` hook, settings, slash command, dashboard routes and desktop chip. There are no external guides, package symlinks, root skills, PATH entries or generated build copies.
 
 ## Product and operational state
 
-Only the package is installed. Task-local `.riel/` remains in its worktree. The engine exclusively writes `.riel/runs/slug.json` and its generated view `.riel/runs/slug.md`, `.riel/shapings/slug.json` and view, `.riel/project.json` and view, logs under `.riel/logs/`, and archive copies under `.riel/archive/`. Legacy v5 files are not read and there is no migration.
+Only the package is installed. Task-local `.riel/` remains in its worktree. In the 6.1 layout the engine writes `.riel/runs/slug.json` (JSON only; no generated Markdown view), `.riel/shapings/slug.md` (one plain editable Markdown file; no shaping JSON), `.riel/project.json` (JSON only; no generated Markdown view), logs under `.riel/logs/`, and archive copies under `.riel/archive/`. Legacy v5 files are not read and there is no migration.
 
 ## Manifest and registration
 
 `plugin.yaml` declares:
 
-- `name: riel`, `version: 6.0.0`, author, license, homepage and a v6 description.
+- `name: riel`, `version: 6.1.0`, author, license, homepage and a v6.1 description.
 - `provides_tools` exactly, in order: `riel_guide`, `riel_project`, `riel_shape`, `riel_run`, `riel_note`, `riel_clean`. There is no `riel_check`.
 - `provides_hooks: [pre_verify]`.
 - `config_schema` with exactly seven keys: `gate` (bool, default true), `gate_attempts` (int, default 1, 0–10), `gate_timeout` (int, default 120), `sync_todos` (bool, default true), `context` (bool, default true), `harness_note` (str, default empty) and `tools` (bool, default true).
@@ -38,12 +38,12 @@ The `riel` prompt section is static: HEAD, live topic line, door line naming the
 `dashboard/plugin_api.py` mounts an `APIRouter` under `/api/plugins/riel/` with synchronous handlers and these routes:
 
 - `GET /health` → `{ok, engine}`; ok is whether the bundled engine exists. No gateway cwd.
-- `GET /run?worktree=...` → listing `{present, worktree, contracts, active, pending, total}`. With `&slug=...` → one contract `{present, worktree, slug, markdown, status}` where `markdown` is the generated `.riel/runs/slug.md` view and `status` is the engine's run status dict. Missing or empty `worktree` returns `present: false` with an error.
+- `GET /run?worktree=...` → listing `{present, worktree, contracts, active, pending, total}`. With `&slug=...` → one contract `{present, worktree, slug, markdown, status}` where `markdown` is rendered in memory by the engine from the canonical `.riel/runs/slug.json` (via the internal `include_markdown` status option; no `.md` file is read or written) and `status` is the engine's run status dict. Missing or empty `worktree` returns `present: false` with an error.
 - `GET /settings` → `{ok: true, ...state}` with `gate`, `tools`, `context`, `harness_note`, `gate_attempts`, `gate_timeout`, `sync_todos`.
 - `POST /settings` → validates the patch through the single settings writer and returns `{ok: true, ...state}` or `{ok: false, error}`.
 - `GET /session_cwd?session_id=...` → `{found, cwd}` for the focused session's stored worktree; missing `session_id` returns `found: false` with an error.
 
-`dashboard/ledger_status.py` reads runs from `.riel/runs/*.json` and returns both the `.md` view and the engine status via `tools._call_engine("run", "status", ...)` / `("run", "list", {})`, without the tool wrapper and without TodoStore. `desktop/plugin.js` registers one chip in `statusBar.right`: hidden with no contract, `Riel` at rest, `Riel ● tool-name` while a tool runs; the dialog opens the generated Markdown and the chip registers two commands toggling `gate` and `context` through `/settings`.
+`dashboard/ledger_status.py` reads runs from `.riel/runs/*.json` and returns both the rendered Markdown and the engine status by calling `tools._call_engine("run", "status", {"slug": slug, "include_markdown": True}, root)` and `("run", "list", {})`, without the tool wrapper and without TodoStore; it never opens a `.md` file for a run. `desktop/plugin.js` registers one chip in `statusBar.right`: hidden with no contract, `Riel` at rest, `Riel ● tool-name` while a tool runs; the dialog shows the in-memory rendered Markdown and the chip registers two commands toggling `gate` and `context` through `/settings`.
 
 ## Installation
 

@@ -63,7 +63,6 @@ def status_contract(slug="alpha", lifecycle="active", done=False, **overrides):
         "lifecycle_reason": None,
         "superseded_by": None,
         "path": f".riel/runs/{slug}.json",
-        "view": f".riel/runs/{slug}.md",
     }
     contract.update(overrides)
     return contract
@@ -174,6 +173,7 @@ class NoteHandlerTest(ScriptTmpTestCase):
         self.assertTrue(payload["ok"])
         self.assertFalse(payload["passed"])
         self.assertFalse(payload["gate_passed"])
+        self.assertNotIn("view", payload)
         self.assertEqual(payload["evidence_ids"], ["E1"])
         self.assertEqual(payload["results"][0]["evidence"], "E1")
         self.assertNotIn("command", payload["results"][0])
@@ -350,6 +350,8 @@ class RunHandlerTest(ScriptTmpTestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["contract"]["slug"], "demo")
         self.assertNotIn("todos", payload["contract"])
+        self.assertNotIn("view", payload)
+        self.assertNotIn("view", payload["contract"])
         self.assertEqual(payload["warnings"], ["gate unfrozen"])
         engine_args = engine.call_args[0][2]
         self.assertEqual(engine_args["slug"], "demo")
@@ -420,6 +422,8 @@ class RunHandlerTest(ScriptTmpTestCase):
                     else:
                         self.assertIn("contract", payload)
                         self.assertNotIn("todos", payload["contract"])
+                        self.assertNotIn("view", payload)
+                    self.assertNotIn("view", payload)
                     if verb in ("create", "update", "activate", "resume"):
                         self.assertEqual(engine_args.get("slug"), "s")
                         self.assertTrue(engine_args.get("include_todos"))
@@ -470,6 +474,7 @@ class ShapeProjectCleanTest(ScriptTmpTestCase):
         self.assertTrue(created["ok"])
         self.assertEqual(created["shape"], {"slug": "s"})
         self.assertTrue(created["valid"])
+        self.assertNotIn("view", created)
         args = engine.call_args[0]
         self.assertEqual(args[:2], ("shape", "create"))
         self.assertEqual(args[2]["slug"], "s")
@@ -488,9 +493,22 @@ class ShapeProjectCleanTest(ScriptTmpTestCase):
             })
         self.assertFalse(updated["valid"])
         self.assertEqual(updated["issues"], ["bad"])
+        self.assertNotIn("view", updated)
         args = engine.call_args[0]
         self.assertEqual(args[1], "update")
         self.assertTrue(args[2]["allow_invalid"])
+
+        # v6.1: create/update forward `path` when the engine returns it, and
+        # NEVER forward a `view` key even if a stale engine still emits one.
+        with mock.patch.object(tools, "_call_engine", return_value={
+            "ok": True, "shape": {"slug": "s", "path": ".riel/shapings/s.md"},
+            "valid": True, "path": ".riel/shapings/s.md", "view": ".riel/x.md",
+        }):
+            created_path = self.call(tools.riel_shape, {
+                "verb": "create", "slug": "s", "spec": {"decided_by": "owner"},
+            })
+        self.assertEqual(created_path["path"], ".riel/shapings/s.md")
+        self.assertNotIn("view", created_path)
 
         with mock.patch.object(tools, "_call_engine", return_value={
             "ok": True, "valid": False, "issues": ["x"], "warnings": [],
@@ -500,13 +518,16 @@ class ShapeProjectCleanTest(ScriptTmpTestCase):
         self.assertEqual(engine.call_args[0][2], {"slug": "s"})
 
         with mock.patch.object(tools, "_call_engine", return_value={
-            "ok": True, "shape": {"slug": "s"}, "valid": True,
-            "issues": [], "warnings": [], "path": ".riel/shapings/s.json",
-            "view": ".riel/shapings/s.md",
+            "ok": True, "shape": {"slug": "s", "path": ".riel/shapings/s.md"},
+            "valid": True, "issues": [], "warnings": [],
+            "path": ".riel/shapings/s.md",
+            "markdown": "<!-- riel-shape id:shp_1 -->\n# Shaping: s\n",
         }) as engine:
             status = self.call(tools.riel_shape, {"verb": "status", "slug": "s"})
-        self.assertEqual(status["path"], ".riel/shapings/s.json")
-        self.assertEqual(status["view"], ".riel/shapings/s.md")
+        self.assertEqual(status["path"], ".riel/shapings/s.md")
+        self.assertEqual(status["markdown"],
+                         "<!-- riel-shape id:shp_1 -->\n# Shaping: s\n")
+        self.assertNotIn("view", status)
         self.assertEqual(engine.call_args[0][2], {"slug": "s"})
 
         with mock.patch.object(tools, "_call_engine", return_value={

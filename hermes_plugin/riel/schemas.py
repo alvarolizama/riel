@@ -1,8 +1,8 @@
 """Tool schemas — what the LLM reads to decide when to call these tools.
 
 Machinery only: every task tool delegates to the bundled v6 engine, which is
-the sole writer of `.riel/` (canonical JSON state plus its generated markdown
-view). Descriptions state the contract the model needs, not how the engine is
+the sole writer of `.riel/` (runs and the project in canonical JSON; shapings
+in editable Markdown). Descriptions state the contract the model needs, not how the engine is
 implemented — the full prose lives in the package's guide, which `riel_guide`
 serves.
 
@@ -97,7 +97,7 @@ RIEL_PROJECT = {
     "name": "riel_project",
     "description": (
         "Riel project — the ORDER in which a set of shapings gets executed "
-        "(.riel/project.json). verb=create writes the project from a spec with "
+        "(.riel/project.json, JSON only — no project.md). verb=create writes the project from a spec with "
         "title and nodes (each node: title, optional id, question, shaping slug, "
         "depends_on), update edits it (title/nodes/spec), validate checks the "
         "graph (unique ids, acyclic depends_on, referenced shapings exist), and "
@@ -136,15 +136,17 @@ RIEL_PROJECT = {
 RIEL_SHAPE = {
     "name": "riel_shape",
     "description": (
-        "Riel shaping — ONE question's evidence, written canonically to "
-        ".riel/shapings/slug.json plus a generated .md view. verb=create needs "
-        "spec with question, answer and at least one finding or decided_by "
-        "(findings may be strings or {id,title,body,source}; source references "
-        "are verified against the worktree, and broken sources reject create). "
-        "update edits fields (allow_invalid=true saves work in progress), "
-        "validate checks structure and sources, status reads one, list "
-        "summarizes all. Shapings are optional for clear briefs. Riel explains "
-        "the format and validates it; the engine writes it."
+        "Riel shaping — ONE question's evidence, kept as editable Markdown at "
+        ".riel/shapings/<slug>.md (edit the file by hand; validate and status "
+        "read the .md live). verb=create needs spec with question, answer and "
+        "at least one finding or decided_by (findings may be strings or "
+        "{id,title,body,source}; source references are verified against the "
+        "worktree, and broken sources reject create). update edits fields "
+        "(allow_invalid=true saves work in progress), validate checks "
+        "structure and sources, status reads one and returns the file's "
+        "markdown, list summarizes all. Shapings are optional for clear "
+        "briefs. Riel explains the format and validates it; the engine "
+        "writes it."
     ),
     "parameters": {
         "type": "object",
@@ -185,8 +187,9 @@ RIEL_SHAPE = {
 RIEL_RUN = {
     "name": "riel_run",
     "description": (
-        "Riel run — ONE door for a contract in .riel/runs/slug.json (canonical "
-        "JSON, with a generated .md view), executed in place. Twelve verbs: "
+        "Riel run — ONE door for a contract in .riel/runs/<slug>.json "
+        "(canonical JSON only — no .md on disk; edit via verb=update), "
+        "executed in place. Twelve verbs: "
         "create (spec with objective, phases of claims/gates, scope; gates "
         "default proves to their own phase's claims), update (partial spec; "
         "reports reopened_gates when a changed gate cmd invalidates evidence), "
@@ -236,7 +239,8 @@ RIEL_RUN = {
                 "description": (
                     "For create/update/validate: objective, title, context, "
                     "deliverable, constraints, do_not, scope {allow, deny}, "
-                    "shaping (optional slug), phases [{id, title, steps, "
+                    "shaping (optional shaping slug, or a worktree-relative "
+                    ".md context file), phases [{id, title, steps, "
                     "depends_on, claims [{id, text}], gates [{id, label, cmd, "
                     "timeout, proves}]}] (see riel_guide topic='run')."
                 ),

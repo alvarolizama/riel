@@ -1,7 +1,7 @@
 ---
 topic: tools
 trigger: "Use for Riel's six-tool surface (guide, project, shape, run, note, clean), the response envelope, worktree resolution, settings, /riel and TodoStore sync."
-version: 6.0.0
+version: 6.1.0
 ---
 # tools — Six doors, one worktree
 
@@ -26,7 +26,9 @@ Riel exposes six typed tools over one engine; no tool takes argv. `riel_guide` a
 
 Every response is one flat JSON object of the form `tool`, `worktree`, `ok` plus tool-specific fields. `ok` means the operation was processed; on failure it is `false` with an `error` string. In `riel_note` with gates, `ok` only says the note was written: `passed` (mirrored by `gate_passed`) is the result of the gate commands, false if any command exited non-zero or `partial` was true. There is no wrapper around stdout or stderr; state fields are flattened at the top level.
 
-Success shapes by tool: `riel_run` `create`/`update`/`activate`/`pause`/`resume`/`supersede`/`abandon` and `status` return `contract`; `list` returns `contracts`; `validate` returns `valid`, `issues`, `warnings`; `slice` returns `slice`; `archive` returns `archived_slug` and `archived_to`. `riel_shape` returns `shape` (plus `valid` on create and update, and `path`, `view` on status), `shapes` on list, or validation fields. `riel_project` returns `project` or validation fields. `riel_guide` returns `topic`, `section`, `markdown` and `bytes`; the text appears once, in `markdown`, with its exact UTF-8 byte count.
+Success shapes by tool: `riel_run` `create`/`update`/`activate`/`pause`/`resume`/`supersede`/`abandon` and `status` return `contract`; `list` returns `contracts`; `validate` returns `valid`, `issues`, `warnings`; `slice` returns `slice`; `archive` returns `archived_slug` and `archived_to`. `riel_shape` returns `shape` (plus `valid` on create and update; `status` also returns `path` and `markdown`, the raw Markdown of `.riel/shapings/<slug>.md`), `shapes` on list, or validation fields. `riel_project` returns `project` (with `path` `.riel/project.json`) or validation fields. `riel_guide` returns `topic`, `section`, `markdown` and `bytes`; the text appears once, in `markdown`, with its exact UTF-8 byte count.
+
+State on disk is canonical JSON at `.riel/runs/<slug>.json` and `.riel/project.json`, plus editable Markdown at `.riel/shapings/<slug>.md`. No view files are written; the desktop chip renders run Markdown in memory from the canonical JSON through the engine's internal `include_markdown` status option, which never touches disk.
 
 ## Calling run, note and close
 

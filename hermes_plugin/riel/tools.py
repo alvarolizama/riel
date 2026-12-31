@@ -5,8 +5,11 @@ Every task handler calls the **bundled v6 engine** through ONE public function,
 `engine.dispatch(request, worktree)` in-process (the fast path, ~1 ms per
 call, no chdir and no global stream redirection) and falls back to the CLI
 subprocess shape `run.py --worktree DIR '<json request>'` only when the engine
-module cannot be imported. The engine stays the sole writer of `.riel/`:
-canonical JSON state plus its generated markdown view.
+module cannot be imported. The engine stays the sole writer of `.riel/`: runs
+and the project live as canonical JSON (`.riel/runs/<slug>.json`,
+`.riel/project.json`), and shapings live as editable Markdown in
+`.riel/shapings/<slug>.md` — the engine renders a run's Markdown in memory on
+request; no `.md` view is written to disk for runs or the project.
 
 The surface is SIX typed tools:
 
@@ -488,7 +491,7 @@ def riel_shape(args: dict, **kwargs) -> str:
             "issues": list(res.get("issues") or []),
             "warnings": list(res.get("warnings") or []),
             "path": res.get("path"),
-            "view": res.get("view"),
+            "markdown": res.get("markdown", ""),
         }
         return _dump(_ok("riel_shape", worktree, **fields))
     # create / update
@@ -496,6 +499,8 @@ def riel_shape(args: dict, **kwargs) -> str:
         "shape": res.get("shape"),
         "valid": bool(res.get("valid", True)),
     }
+    if "path" in res:
+        fields["path"] = res.get("path")
     if "issues" in res:
         fields["issues"] = list(res.get("issues") or [])
     if "warnings" in res:

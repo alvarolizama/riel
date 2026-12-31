@@ -18,7 +18,7 @@ The status dict includes `"todos"` only when the engine is called with `include_
 
 ## Run status
 
-`riel_run(verb="status")` is the machine state for the gate, the chip and the model. It returns the run's `slug`, `title`, `objective`, `lifecycle` (`draft`, `active`, `paused`, `done`, `superseded` or `abandoned`), `done` bool, `rev`, derived `current_phase`, `ready_phases` and `next`, claim and gate results, open questions (`open`/`closed`), `evidence` (`total`, `counted`), `scope_violations`, `stuck_gates`, `shaping`, `shaping_changed`, the `focus` card (`phase`, `deliverable`, `pending_gates`, `open_claims`, `do_not`, `open_questions`), `lifecycle_reason`, `superseded_by`, `path` and `view`. With no `slug`, `status` succeeds only when exactly one contract exists; with several it fails listing the slugs. `list` always returns `contracts` sorted by slug, empty included.
+`riel_run(verb="status")` is the machine state for the gate, the chip and the model. It returns the run's `slug`, `title`, `objective`, `lifecycle` (`draft`, `active`, `paused`, `done`, `superseded` or `abandoned`), `done` bool, `rev`, derived `current_phase`, `ready_phases` and `next`, claim and gate results, open questions (`open`/`closed`), `evidence` (`total`, `counted`), `scope_violations`, `stuck_gates`, `shaping`, `shaping_changed`, the `focus` card (`phase`, `deliverable`, `pending_gates`, `open_claims`, `do_not`, `open_questions`), `lifecycle_reason`, `superseded_by` and `path` (`.riel/runs/slug.json`; no rendered-Markdown key). With no `slug`, `status` succeeds only when exactly one contract exists; with several it fails listing the slugs. `list` always returns `contracts` sorted by slug, empty included.
 
 ## Gate hook and prompt section
 
