@@ -3,6 +3,103 @@
 Notable changes to Riel. Version numbers refer to `hermes_plugin/riel/plugin.yaml`;
 packaged guides carry their own versions.
 
+## 5.1.0
+
+### Added
+- **`riel_note --json`** (internal CLI flag used by the tool wrapper): the engine emits
+  one JSON object with `message`, `evidence` ids, `gate_exit_code`, `gate_passed`,
+  `claims`, `gates`, `done`, `revision`, `slug`, `todos`, and state flags. Plain `note`
+  keeps its human text output.
+- **Structured `riel_note` tool envelope**: `passed` mirrors `gate_passed` for gate notes
+  (top-level `exit_code` only says the note was written), plus `note_ok`, `gate_exit_code`,
+  `gate_passed`, `evidence_ids`, `revision`, `done`, `claims`, `gates`, `current_phase`,
+  `next`, `dirty_since_evidence`, `scope_violations`, `stuck_gates`, `open`, human
+  `stdout` and engine-only `stderr`; `todos` is never returned to the model.
+- **Gate timeout controls**: `timeout` parameter on `riel_note` (integer seconds),
+  `gate_timeout` setting (default 120 s, read live via `/riel timeout N` or
+  `POST /settings`, no gateway restart), and `RIEL_NOTE_TIMEOUT` read per call by the
+  engine. Timeouts kill the whole process group and record `gate_exit_code` 124.
+- **`sync_todos` setting** (default true) and `/riel sync on|off`; TodoStore
+  synchronization only after mutating verbs.
+- **`run status --no-todos`, `run list --no-todos`, and `run list --run <slug>`** as an
+  optional filter; `riel_run status`/`list` pass `--no-todos` and omit `todos`.
+- **`note --timeout`** flags, and `run validate` now validates the linked shaping and its
+  `— source:` references (since 5.1.0).
+- **`repository@` source alias** alongside `repo@`, both verified against the worktree.
+
+### Changed
+- **`tree_sha` is a pure content hash**: tracked working-tree blobs plus untracked
+  non-ignored files, excluding `.riel/` and `.git/` — no `HEAD`. Committing passed content
+  no longer sets `dirty_since_evidence` nor reopens `done`.
+- **Attributed scope via a runtime `## Scope` section**: `activate` stores a fixed
+  baseline (`baseline_b64`, zlib+base64 `{path: blob_sha1}`) after `## Evidence`, outside
+  the hashed Definition; `note` preserves it and `rebase` refreshes it. `scope_violations`
+  is `delta(baseline, current)` filtered by `allow:`/`deny:` globs: pre-existing dirty
+  files untouched by the run are clean, committing an out-of-scope file does not launder
+  it, reverting it to baseline content (or deleting a new untracked violator) clears it,
+  and `rebase` starts a new baseline while reopening all gates and claims. Runs without
+  `## Scope` fall back to `git status` paths.
+- **Gate command runs outside `.run.lock`**: a slow gate never blocks other contracts; the
+  lock covers only the brief evidence write, which refuses with "contract changed while
+  gate was running — re-run the gate" if the revision or hashes moved.
+- **Timeout resolution per call** (flag → `gate_timeout` setting → `RIEL_NOTE_TIMEOUT` →
+  120 s) and process-group kill (`start_new_session` + `killpg`).
+- **`section.py` prompt section is 100% static**: HEAD, live topic line, tool door line
+  (including the deferred `tool_search "riel"` note) and optional `harness_note`; it no
+  longer publishes worktree state, Core or pending counts (Hermes freezes sections once
+  per session).
+- **`pre_verify`** reads `run list --no-todos` once via `tools._engine_call`
+  (in-process first, subprocess only as fallback), counts only active non-done contracts,
+  treats an active run with an open `Q#` as waiting for the owner, isolates per-contract
+  errors in `broken_slugs`, ignores `.riel/` edits, uses the session cwd only when the
+  turn edited no files, and emits non-destructive nudges (attribute before reverting;
+  rebase reopens all gates/claims; frozen gates omit `command`; read `passed`).
+- **`riel_guide` returns text in `stdout` only** (no duplicate `content` key); a topic
+  returns the section outline, `section` selects one `## heading`, `full=true` the body.
+- **`core` separators** accept em-dash, en-dash, `--`, ` - ` and `:` (normalized to
+  ` — `); `CORE_MAX = 2` enforced per run.
+- **TodoStore sync only on mutations** (`note` from its own JSON with no extra engine
+  call; `activate`/`rebase` with one auxiliary status call; `clean` clears), namespace
+  `riel-<slug>-`, preserving user rows and other contracts.
+
+### Fixed
+- **`worktree` resolution** never returns `''` and falls back in order: explicit →
+  recorded session cwd by `task_id`/`session_id`/`session_key` → `TERMINAL_CWD` →
+  `os.getcwd()`; documentation recommends passing an absolute path for destructive or
+  ambiguous calls.
+- **`pre_verify` counted drafts** in pending totals and could silence the gate when one
+  draft or broken contract failed to read; both fixed (`status == "active"` only,
+  `broken_slugs`).
+- **Nudge was destructive**: it ordered reverting scope paths and blind rebase; it now
+  attributes first and warns that rebase reopens everything.
+- **`close` accepted failed, partial or old-revision evidence**; it now requires an
+  existing, counted, passing `E#` of the current revision.
+- **`partial` evidence reset or extended `stuck_gates` streaks**; only complete evidence
+  counts now.
+- **`one note, one kind` was incomplete**: mixing gate, core, open or close is now
+  refused for every pair.
+- **`repository@` passed without verification** and `repo@<sha>` ignored the revision;
+  both now verify (`git show` for a concrete rev, worktree for `HEAD`/none); symbol
+  matching uses word boundaries and an out-of-range symbol is a WARN (exit 0).
+- **Invisible placeholders in `shape new`**: leftover `{{…}}` markers are reported by the
+  renderer (comment markers excluded).
+- **`run list --run` argparse error** fixed; `run list` accepts `--run` as an optional
+  filter.
+- **Desktop chip HTTP polling** made a double `run list` call and wrote the TodoStore;
+  `ledger_status` calls `_engine_call` once with `--no-todos`.
+- **TodoStore warnings on successful stderr** removed; no store means no `todo_sync` and
+  silent stderr. `_store_for` no longer falls back to the CLI agent's store when a
+  non-empty unknown `session_id` is given.
+- **Legacy fallbacks in hooks/section/ledger_status** removed (no camelCase aliases or
+  silent cross-session cwd).
+
+### Removed
+- **`template` parameter / `--template` on `run new`**: it renders the `run` template;
+  `params` fills placeholders only.
+- Dead code `shaping_answer`, `shaping_title`, `slugify` and `_declare_shaping`;
+  `activate` no longer rewrites `### Shaping` (the author writes it, `activate` inserts
+  `### Basis`).
+
 ## 5.0.0
 
 ### Added

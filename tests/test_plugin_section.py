@@ -3,16 +3,15 @@
 Stdlib-only and Hermes-free on purpose: the section is loaded from the repo
 package and the only Hermes touch (`hermes_cli.config.load_config_readonly`)
 is faked, so these tests exercise the render the way a session build does —
-including the budget, the fail-open switches and the operator's note. The
-state line runs against the stub engine (the same file the handler suite
-uses), so the whole block is testable without the bundled engine's file.
+including the budget, the fail-open switches and the operator's note.
+
+The section is STATIC (Hermes freezes the system prompt snapshot once per
+session): these tests pin that `render` carries no volatile worktree state and
+never touches the engine or `dashboard/ledger_status`.
 """
 
-import json
 import os
-import shutil
 import sys
-import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -24,7 +23,6 @@ PLUGIN = REPO / "hermes_plugin" / "riel"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 
-import _stub_engine as stub  # noqa: E402
 from hermes_plugin.riel import section  # noqa: E402
 
 
@@ -41,15 +39,10 @@ def fake_hermes_config(settings=None):
 
 class SectionTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="riel-section-test-")
+        self.tmp = os.path.realpath(HERE.parent)
         fake_hermes_config({})
-        # The section reads the worktree through the dashboard's `read_run`,
-        # which reaches the engine via its own tools reference — point that at
-        # the stub so the state line is exercised end-to-end, offline.
-        stub.install(section._ledger_status().tools)
 
     def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
         for name in ("hermes_cli", "hermes_cli.config"):
             sys.modules.pop(name, None)
 
@@ -82,18 +75,17 @@ class SectionTest(unittest.TestCase):
         self.assertTrue(block)
         self.assertLessEqual(len(block), section.SECTION_MAX_CHARS)
 
-    def test_the_state_and_the_note_yield_to_the_budget(self):
-        """Nothing is cut mid-sentence: the volatile parts are dropped whole."""
+    def test_the_note_yields_to_the_budget(self):
+        """Nothing is cut mid-sentence: the operator's note is dropped whole."""
         original = section.SECTION_MAX_CHARS
         try:
-            # Room for the core block and the state, not for the operator's note.
             core = len(section.HEAD) + len(section.index_line()) + len(section._door_line()) + 4
+            fake_hermes_config({"harness_note": "x" * 200})
             section.SECTION_MAX_CHARS = core + 160
             block = section.render({"cwd": self.tmp})
             self.assertTrue(block)
             self.assertLessEqual(len(block), section.SECTION_MAX_CHARS)
-            self.assertNotIn("\u2026", block.splitlines()[-1])  # no truncated tail
-            # Now: not even the state fits.
+            self.assertNotIn("x" * 200, block)
             section.SECTION_MAX_CHARS = core + 1
             tight = section.render({"cwd": self.tmp})
             self.assertEqual(tight.splitlines()[0], section.HEAD)
@@ -150,80 +142,28 @@ class SectionTest(unittest.TestCase):
     def render(self):
         return section.render({"cwd": self.tmp})
 
-    # -- the worktree state ------------------------------------------------
+    # -- static only: no volatile state, no engine call --------------------
 
-    def test_state_line_reads_the_active_run(self):
-        tools = section._ledger_status().tools
-        stub.seed(self.tmp, goal="ship the package", next="run the suite")
-        payload = json.loads(tools.riel_note({"core": "fact — x", "worktree": self.tmp}))
-        self.assertEqual(payload["exit_code"], 0, payload)
-        state = section.state_line(self.tmp)
-        self.assertIn("Goal: ship the package", state)
-        self.assertIn("Next: run the suite", state)
-        self.assertIn("0 claims (0 open) · 0 gates (0 pending) · 0 evidence", state)
+    def test_render_has_no_volatile_state_line_or_ledger_api(self):
+        self.assertFalse(hasattr(section, "state_line"))
+        self.assertFalse(hasattr(section, "_ledger_status"))
+        self.assertFalse(hasattr(section, "_read_runs"))
+        for marker in ("Worktree state", "Goal:", "Next:", "STALE"):
+            self.assertNotIn(marker, self.block())
 
-    def test_no_run_means_no_state_line(self):
-        self.assertEqual(section.state_line(self.tmp), "")
+    def test_render_ignores_session_info_and_never_calls_the_engine(self):
+        calls = []
+        original = section._load.session_cwd
 
-    def test_a_junk_worktree_is_silence_not_an_error(self):
-        self.assertEqual(section.state_line(""), "")
-        self.assertEqual(section.state_line(os.path.join(self.tmp, "nope")), "")
+        def boom(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("render must not resolve or read worktree state")
 
-    def test_the_block_carries_the_state_when_there_is_a_run(self):
-        stub.seed(self.tmp, goal="ship the package")
-        self.assertIn("Worktree state — `run` · Goal: ship the package", self.render())
-
-    def test_state_line_renders_focus_alerts_and_sublines(self):
-        stub.seed(
-            self.tmp,
-            goal="ship v5",
-            dirty_since_evidence=True,
-            scope_violations=["bad/file.py"],
-            stuck_gates={"G1": 3},
-            focus={
-                "phase": "F1",
-                "deliverable": ["ship"],
-                "pending_gates": [],
-                "open_claims": [],
-                "do_not": ["never touch prod", "never skip checks"],
-                "core": ["db — sqlite in .riel"],
-            },
-        )
-        state = section.state_line(self.tmp)
-        self.assertIn("dirty since evidence", state)
-        self.assertIn("scope violations: 1", state)
-        self.assertIn("stuck: G1(3)", state)
-        self.assertIn("  DO NOT: never touch prod; never skip checks", state)
-        self.assertIn("  Core: db — sqlite in .riel", state)
-
-    def test_state_line_renders_stale_contract(self):
-        stub.seed(self.tmp, error="stale state: definition changed since r1")
-        state = section.state_line(self.tmp)
-        self.assertIn("Worktree state — `run` · STALE (run riel_run rebase)", state)
-
-    def test_focus_sublines_respect_section_budget(self):
-        stub.seed(
-            self.tmp,
-            goal="ship v5",
-            focus={
-                "do_not": ["rule " + ("x" * 200)],
-                "core": ["fact — " + ("y" * 200)],
-            },
-        )
-        block = self.render()
-        self.assertLessEqual(len(block), section.SECTION_MAX_CHARS)
-        self.assertIn("  DO NOT:", block)
-        self.assertIn("  Core:", block)
-
-        original = section.SECTION_MAX_CHARS
-        try:
-            core_len = len(section.HEAD) + len(section.index_line()) + len(section._door_line()) + 4
-            section.SECTION_MAX_CHARS = core_len + 20
-            tight = self.render()
-            self.assertLessEqual(len(tight), section.SECTION_MAX_CHARS)
-            self.assertNotIn("Worktree state —", tight)
-        finally:
-            section.SECTION_MAX_CHARS = original
+        section._load.session_cwd = boom
+        self.addCleanup(setattr, section._load, "session_cwd", original)
+        block = section.render({"cwd": "/tmp/anywhere", "session_id": "s1"})
+        self.assertTrue(block)
+        self.assertEqual(calls, [])
 
 
 class GuideWiringTest(unittest.TestCase):
@@ -237,10 +177,10 @@ class GuideWiringTest(unittest.TestCase):
             self.assertIn(topic, line)
         self.assertIn('riel_guide(topic="', line)
 
-    def test_the_engine_the_section_reads_through_is_in_the_package(self):
-        module = section._ledger_status()
-        self.assertTrue(Path(module.ENGINE).is_file(), module.ENGINE)
-        self.assertEqual(os.path.basename(os.path.dirname(str(module.ENGINE))), "engine")
+    def test_section_module_does_not_import_ledger_status(self):
+        source = (PLUGIN / "section.py").read_text(encoding="utf-8")
+        self.assertNotIn("ledger_status", source)
+        self.assertNotIn("importlib.util.spec_from_file_location", source.split("try:", 1)[-1])
 
     def test_no_hermes_import_at_module_level(self):
         for name in ("section.py", "settings.py"):

@@ -1,12 +1,13 @@
 """`pre_verify` — the Riel gate on the ACTIVE run, enforced by the runtime.
 
-Riel's rule: while a contract is ACTIVE in the worktree, the turn does not
-close with pending claims or gates. The contracts (`.riel/runs/<slug>.md`) carry the
-claims and the gates; the engine's `run status` knows which ones are done.
-This hook asks the engine — IN-PROCESS, through the same safe path the tools
-use (explicit worktree, explicit sinks; never a subprocess fallback) — and if
-the run is active with work pending, answers `{"action": "continue", …}` so
-the agent keeps going instead of closing the turn.
+Riel's rule: after a turn that edits code in a worktree with an active, non-done
+contract, the turn does not close while that contract has pending claims or
+gates (unless it is waiting on an open `Q#` question for the owner). Drafts and
+finished runs are never counted. The contracts live in `.riel/runs/<slug>.md`.
+This hook reads the engine via `tools._engine_call` (in-process first through
+`run list --no-todos`; subprocess fallback only if the engine cannot load in
+this interpreter) and, if the run is active with work pending, answers
+`{"action": "continue", …}` so the agent keeps going instead of closing the turn.
 
 Bounds that keep it honest:
 
@@ -14,7 +15,11 @@ Bounds that keep it honest:
     edited files → never nudge. A worktree with no `.riel/runs/` contract
     is NOT gated: the gate reads contract state, nothing else.
   * **Only an ACTIVE run.** A run that exists but is not activated (draft,
-    written by hand, awaiting validate) is the agent's business, not the gate's.
+    written by hand, awaiting validate) or is already done is the agent's
+    business, not the gate's.
+  * **Waiting for the owner.** An active run with at least one open question
+    (`open` value `"open"`) is waiting for the owner's answer: it does not
+    nudge and contributes no pending counts.
   * **Self-throttled.** At most `gate_attempts` nudges per turn (default 1),
     on top of Hermes' own cap (`agent.max_verify_nudges`, 3 by default).
   * **Never blocks.** Every failure path — no run, missing bundled engine,
@@ -114,23 +119,36 @@ def _normalize(raw, *, require_absolute: bool = False) -> Path | None:
         return None
 
 
+def _is_riel_path(path_str) -> bool:
+    """True when *path_str* lives inside a `.riel/` directory."""
+    try:
+        return ".riel" in Path(str(path_str)).parts
+    except (TypeError, ValueError):
+        return False
+
+
 def find_worktree(changed_paths, session_cwd=None, max_depth: int = MAX_ANCESTOR_DEPTH) -> str | None:
     """The Riel-tracked worktree this turn's edits belong to, or None.
 
     The **edited files win** over the session cwd: the gate asks "did you
     finish the run you just touched", and a turn can edit a worktree other
-    than the one the session sits in (absolute paths, several repos). The
-    session cwd is the fallback for the case where no edited path resolves to
-    a tracked worktree.
+    than the one the session sits in (absolute paths, several repos). When
+    `changed_paths` is non-empty and NONE of those paths resolves to a tracked
+    worktree, the session cwd is NOT tried (the turn touched something else).
+    The session cwd is the fallback only when `changed_paths` is empty.
 
-    Both are guesses that only count when an ACTIVE RUN is actually there —
+    Both are guesses that only count when a contract is actually there —
     "no contract" means "not a Riel task", never "use the gateway's cwd",
-    and a worktree without one is left alone. Blanks and relative
+    and a worktree without one is left alone. `.riel/` paths are ignored
+    (state edits alone never trigger the gate). Blanks and relative
     paths are skipped for the same reason: `Path("")` is `.`, which would
     silently answer about whatever directory the process runs in.
     """
+    raw_paths = list(changed_paths or [])
     candidates = []
-    for raw in changed_paths or []:
+    for raw in raw_paths:
+        if _is_riel_path(raw):
+            continue
         start = _normalize(raw, require_absolute=True)
         if start is None:
             continue
@@ -142,56 +160,45 @@ def find_worktree(changed_paths, session_cwd=None, max_depth: int = MAX_ANCESTOR
             if depth >= max_depth:
                 break
             candidates.append(parent)
-    candidates.append(_normalize(session_cwd))
+    if not raw_paths:
+        candidates.append(_normalize(session_cwd))
     for candidate in candidates:
         if candidate is not None and _has_run(candidate):
             return str(candidate)
     return None
 
 
-def _pending_items(items) -> int:
-    """How many of *items* (a claims/gates list) are not done yet.
-
-    Defensive fold for list-shaped state (each item a dict with `done`/`exit_code`
-    or a string opening with the checkpoint mark) — never raises on a shape it
-    does not recognize.
-    """
-    pending = 0
-    for item in items or []:
-        if isinstance(item, dict):
-            if item.get("done") is not True and item.get("exit_code") != 0:
-                pending += 1
-        elif isinstance(item, str):
-            if not item.lstrip().startswith("✓"):
-                pending += 1
-    return pending
-
-
 def _pending(state, key: str, done_value: str) -> int:
-    """Pending count for one register, in EITHER status shape.
+    """Pending count for one register — dict id→word, else 0.
 
     The engine's `run status` answers DICTS of id → word (`{"P1": "open"}`,
-    `{"G1": "pending"}`); a list shape is tolerated for robustness.
+    `{"G1": "pending"}`). A non-dict shape counts as 0 (no legacy shims).
     """
     items = state.get(key) or {}
     if isinstance(items, dict):
         return sum(1 for value in items.values() if value != done_value)
-    return _pending_items(items)
+    return 0
 
 
 def _is_active(state: dict) -> bool:
-    """The run is active: the engine says so (`status: "active"`) — or the
-    boolean `active` some shapes carry. A draft is never active."""
-    if state.get("status") == "active":
-        return True
-    return state.get("active") is True
+    """The run is active: the engine says `status: "active"`. A draft is never."""
+    return state.get("status") == "active"
+
+
+def _waiting_owner(state: dict) -> bool:
+    """True when an active contract has at least one open question (`Q#` open)."""
+    register = state.get("open")
+    return isinstance(register, dict) and any(v == "open" for v in register.values())
 
 
 def assess(worktree) -> dict:
     """Run-state facts the gate decides on. Never raises; no subprocess.
 
-    The engine is reached the same safe way the tools reach it — in-process,
-    explicit worktree, explicit sinks — so a gate turn never shells out.
+    The engine is called ONCE through `tools._engine_call(["run", "list",
+    "--no-todos"], …)`: no TodoStore, no tool wrapper, no side effects.
+    Counts include ONLY active, non-done contracts (so claims/gates numbers
+    match the pending ones). A contract that fails to read is isolated in
+    `broken_slugs`; `facts["error"]` is reserved for a failed GLOBAL call.
     """
     facts = {
         "present": False,
@@ -207,6 +214,8 @@ def assess(worktree) -> dict:
         "scope_violations": {},
         "stuck_gates": {},
         "pending_details": [],
+        "waiting_owner_slugs": [],
+        "broken_slugs": [],
         "do_not": [],
         "error": None,
     }
@@ -215,18 +224,15 @@ def assess(worktree) -> dict:
         return facts
     facts["present"] = True
     try:
-        payload = json.loads(tools.riel_run({"verb": "list", "worktree": str(root)}))
+        code, out, err = tools._engine_call(["run", "list", "--no-todos"], str(root))
     except Exception as exc:
         facts["error"] = f"the gate could not read the run state: {exc}"
         return facts
-    if payload.get("error"):
-        facts["error"] = payload["error"]
-        return facts
-    if payload.get("exit_code") != 0:
-        facts["error"] = (payload.get("stderr") or "").strip() or "the engine's list call failed"
+    if code != 0:
+        facts["error"] = (err or "").strip() or "the engine's list call failed"
         return facts
     try:
-        listing = json.loads(payload.get("stdout") or "{}")
+        listing = json.loads(out or "{}")
     except ValueError:
         facts["error"] = "the engine's list call did not return JSON"
         return facts
@@ -235,33 +241,34 @@ def assess(worktree) -> dict:
         facts["error"] = "the engine's list call did not return contracts"
         return facts
     facts["contracts"] = len(contracts)
-    # Several tracks may be active at once: the gate holds the turn while ANY
-    # of them has work without evidence. A stale contract MUST surface to the
-    # agent (rebase), while a genuinely unreadable contract fails open.
     for state in contracts:
         if not isinstance(state, dict):
             continue
         slug = state.get("slug") or "?"
         if state.get("error"):
-            if "stale state" in str(state["error"]).lower():
+            text = str(state["error"])
+            if "stale state" in text.lower():
                 facts["stale_slugs"].append(slug)
                 facts["active"] = True
-                continue
-            facts["error"] = state["error"]
-            return facts
-        active = _is_active(state)
-        if active:
-            facts["active"] = True
-        facts["claims"] += len(state.get("claims") or {})
-        facts["gates"] += len(state.get("gates") or {})
-        pending_claims = _pending(state, "claims", "covered")
-        pending_gates = _pending(state, "gates", "passed")
-        facts["pending_claims"] += pending_claims
-        facts["pending_gates"] += pending_gates
-        if not active:
+            else:
+                facts["broken_slugs"].append(slug)
             continue
-        if pending_claims or pending_gates:
-            facts["pending_slugs"].append(slug)
+        if not _is_active(state):
+            continue
+        facts["active"] = True
+        if _waiting_owner(state):
+            facts["waiting_owner_slugs"].append(slug)
+            continue
+        done = bool(state.get("done"))
+        if not done:
+            facts["claims"] += len(state.get("claims") or {})
+            facts["gates"] += len(state.get("gates") or {})
+            pending_claims = _pending(state, "claims", "covered")
+            pending_gates = _pending(state, "gates", "passed")
+            facts["pending_claims"] += pending_claims
+            facts["pending_gates"] += pending_gates
+            if pending_claims or pending_gates:
+                facts["pending_slugs"].append(slug)
         if state.get("dirty_since_evidence"):
             facts["dirty_slugs"].append(slug)
         if state.get("scope_violations"):
@@ -270,22 +277,23 @@ def assess(worktree) -> dict:
             facts["stuck_gates"][slug] = dict(state["stuck_gates"])
         focus = state.get("focus")
         if isinstance(focus, dict):
-            pending_g = [
-                {"id": g["id"], "command": str(g.get("command") or "")}
-                for g in (focus.get("pending_gates") or [])
-                if isinstance(g, dict) and g.get("id")
-            ]
-            open_c = [
-                c["id"]
-                for c in (focus.get("open_claims") or [])
-                if isinstance(c, dict) and c.get("id")
-            ]
-            if pending_g or open_c:
-                facts["pending_details"].append({
-                    "slug": slug,
-                    "pending_gates": pending_g,
-                    "open_claims": open_c,
-                })
+            if not done:
+                pending_g = [
+                    {"id": g["id"], "command": str(g.get("command") or "")}
+                    for g in (focus.get("pending_gates") or [])
+                    if isinstance(g, dict) and g.get("id")
+                ]
+                open_c = [
+                    c["id"]
+                    for c in (focus.get("open_claims") or [])
+                    if isinstance(c, dict) and c.get("id")
+                ]
+                if pending_g or open_c:
+                    facts["pending_details"].append({
+                        "slug": slug,
+                        "pending_gates": pending_g,
+                        "open_claims": open_c,
+                    })
             for bullet in focus.get("do_not") or []:
                 text = str(bullet).strip()
                 if text and text not in facts["do_not"]:
@@ -335,22 +343,28 @@ def nudge_message(worktree: str, facts: dict) -> str | None:
         stale_list = ", ".join(f"`{s}`" for s in stale_slugs)
         lines.append(
             f"Contrato stale ({stale_list}): la definición o el shaping cambió; "
-            f"ejecuta `riel_run(verb=\"rebase\")` (run={stale_slugs[0]}) para re-fijar hashes."
+            f"`riel_run(verb=\"rebase\", run=\"{stale_slugs[0]}\")` re-fija los hashes, "
+            "pero REABRE TODOS los gates y claims del run (la evidencia vieja queda "
+            "histórica y hay que volver a registrarla): hazlo sólo si el cambio de "
+            "Definition/shaping es intencional."
         )
 
     if scope_violations:
         for slug, paths in scope_violations.items():
             path_list = ", ".join(str(p) for p in paths)
             lines.append(
-                f"Violación de alcance (`{slug}`): archivo(s) fuera de scope: {path_list} — "
-                "reviértelos o actualiza la Definition y ejecuta `riel_run(verb=\"rebase\")`."
+                f"Violación de alcance (`{slug}`): archivos fuera de scope: {path_list} — "
+                "atribuye primero si son de este run o de otro trabajo en el árbol; "
+                "NO reviertas trabajo ajeno. Si son de este run, corrige el código o "
+                "ajusta allow: en la Definition (rebase reabre TODOS los gates y claims)."
             )
 
     if dirty_slugs:
         dirty_list = ", ".join(f"`{s}`" for s in dirty_slugs)
         lines.append(
-            f"Cambios tras evidencia ({dirty_list}): se editó código después de la última "
-            "evidencia aprobada; vuelve a ejecutar el gate correspondiente con `riel_note`."
+            f"Cambios tras evidencia ({dirty_list}): la última evidencia aprobada "
+            "corresponde a otro contenido del árbol (cambios posteriores en disco); "
+            "re-ejecuta los gates con `riel_note` sobre el árbol actual."
         )
 
     if pending_details:
@@ -394,10 +408,12 @@ def nudge_message(worktree: str, facts: dict) -> str | None:
     if pending_gates or pending_claims:
         lines.append(
             "Antes de cerrar: ejecuta los gates reales con "
-            "`riel_note(gates: [\"G#\"], command: \"<el comando real>\", covering: "
-            "\"<alcance>\", claims: [\"P#\"])` — el motor corre el comando y registra la "
-            "evidencia E# — o actualiza el estado del run si ya no aplica, y vuelve a "
-            "cerrar el turno."
+            "`riel_note(gates=[\"G#\"], covering=\"alcance que cubre\", claims=[\"P#\"])` "
+            "— omite `command` cuando el gate ya tiene comando congelado (`— cmd:`) y "
+            "pásalo sólo si el gate no lo tiene; pasa en `claims` sólo los claims que "
+            "ese comando ejercita de verdad. Lee `passed`/`gate_passed` (no el "
+            "`exit_code` de la nota) para saber si el gate pasó — o actualiza el "
+            "estado del run si ya no aplica, y vuelve a cerrar el turno."
         )
     return "\n".join(lines)
 
@@ -414,7 +430,8 @@ def pre_verify(session_id: str = "", coding: bool = False, attempt: int = 0,
     Signature note: Hermes inspects hook signatures and passes every keyword it
     declares, so this stays `**kwargs`-tolerant (a new payload field must never
     break registration). `coding` is accepted but not required — the run check
-    is the real scope.
+    is the real scope. Edits under `.riel/` are ignored: a turn that only wrote
+    run state never triggers the gate.
     """
     if not gate_enabled():
         return None
@@ -426,7 +443,11 @@ def pre_verify(session_id: str = "", coding: bool = False, attempt: int = 0,
     if attempt >= gate_attempts():
         return None
     try:
-        worktree = find_worktree(changed_paths, session_cwd=_session_cwd(session_id))
+        raw_changed = list(changed_paths or [])
+        code_changed = [p for p in raw_changed if not _is_riel_path(p)]
+        if raw_changed and not code_changed:
+            return None
+        worktree = find_worktree(code_changed, session_cwd=_session_cwd(session_id))
         if not worktree:
             return None
         message = nudge_message(worktree, assess(worktree))

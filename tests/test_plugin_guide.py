@@ -143,17 +143,17 @@ class GuideHandlerTest(unittest.TestCase):
         result = self.payload({"topic": RUN})
         self.assertTrue(result["passed"], result)
         self.assertEqual(result["topic"], RUN)
-        self.assertIn("sections", result["content"])
-        self.assertIn('section="<name>"', result["content"])
-        self.assertEqual(result["content"], result["stdout"])
-        self.assertEqual(result["bytes"], len(result["content"]))
+        self.assertIn("sections", result["stdout"])
+        self.assertIn('section="<name>"', result["stdout"])
+        self.assertNotIn("content", result, "the text rides in stdout only, never duplicated")
+        self.assertEqual(result["bytes"], len(result["stdout"]))
 
     def test_full_returns_the_whole_body(self):
         outline = self.payload({"topic": RUN})
         body = self.payload({"topic": RUN, "full": True})
         self.assertTrue(body["passed"], body)
         self.assertGreater(body["bytes"], outline["bytes"])
-        self.assertIn("runs/<slug>.md", body["content"])
+        self.assertIn("runs/<slug>.md", body["stdout"])
 
     def test_a_section_returns_just_that_slice(self):
         whole = self.payload({"topic": RUN, "full": True})
@@ -161,7 +161,8 @@ class GuideHandlerTest(unittest.TestCase):
         self.assertTrue(slice_["passed"], slice_)
         self.assertLess(slice_["bytes"], whole["bytes"])
         self.assertEqual(slice_["section"], "Definition")
-        self.assertIn("## Definition", slice_["content"])
+        self.assertIn("## Definition", slice_["stdout"])
+        self.assertNotIn("content", slice_)
 
     def test_unknown_topic_is_a_structured_error(self):
         result = self.payload({"topic": "no-such-topic"})
@@ -185,8 +186,13 @@ class GuideHandlerTest(unittest.TestCase):
     def test_an_empty_worktree_with_no_repo_still_answers(self):
         """A bare `/tmp` has no `.riel/`: the guide does not care."""
         result = self.payload({"topic": DELEGATE, "worktree": "/tmp"})
-        self.assertEqual(result["bytes"], len(result["content"]))
-        self.assertIn("delegat", result["content"].lower())
+        self.assertEqual(result["bytes"], len(result["stdout"]))
+        self.assertIn("delegat", result["stdout"].lower())
+
+    def test_no_topic_also_has_no_duplicate_content_key(self):
+        result = self.payload({})
+        self.assertNotIn("content", result)
+        self.assertEqual(result["bytes"], len(result["stdout"]))
 
 
 if __name__ == "__main__":

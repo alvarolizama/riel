@@ -66,13 +66,13 @@ class SchemaContractTest(unittest.TestCase):
         for schema in schemas.SCHEMAS:
             self.assertEqual(schema["parameters"]["type"], "object", schema["name"])
 
-    def test_every_task_tool_declares_a_worktree_and_the_guide_does_not(self):
-        """`riel_guide` reads the package's prose: it needs no worktree state."""
+    def test_every_tool_declares_a_worktree_uniformly(self):
+        """All seven tools accept `worktree`; `riel_guide` ignores its state."""
         for schema in schemas.SCHEMAS:
-            if schema["name"] == "riel_guide":
-                self.assertNotIn("worktree", schema["parameters"]["properties"])
-                continue
             self.assertIn("worktree", schema["parameters"]["properties"], schema["name"])
+            self.assertNotIn("worktree", schema["parameters"].get("required", []), schema["name"])
+        guide = next(s for s in schemas.SCHEMAS if s["name"] == "riel_guide")
+        self.assertEqual(guide["parameters"]["properties"]["worktree"], schemas._WORKTREE)
 
 
 class TypedToolsTest(unittest.TestCase):
@@ -221,14 +221,18 @@ class TypedToolsTest(unittest.TestCase):
             "gates": ["G1"], "command": "true", "covering": "wip", "partial": True,
         })
         self.assertEqual(partial["exit_code"], 0)
-        self.assertTrue(partial["passed"])
+        self.assertFalse(partial["passed"],
+                         "partial evidence does not pass the gate, so passed mirrors gate_passed")
+        self.assertTrue(partial["note_ok"])
         self.assertEqual(partial["gate_exit_code"], 0)
         self.assertFalse(partial["gate_passed"])
 
         fail = self.call("riel_note", {
             "gates": ["G1"], "command": "false", "covering": "all", "partial": False,
         })
-        self.assertEqual(fail["exit_code"], 0)
+        self.assertEqual(fail["exit_code"], 0, "the note was written")
+        self.assertTrue(fail["note_ok"])
+        self.assertFalse(fail["passed"])
         self.assertEqual(fail["gate_exit_code"], 1)
         self.assertFalse(fail["gate_passed"])
 

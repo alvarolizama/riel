@@ -1,151 +1,142 @@
 ---
 topic: shaping
 trigger: "Use when research must precede execution: .riel/shapings/<slug>.md asks ONE question and answers it with sourced findings, and a run binds exactly one shaping."
-version: 3.1.0
+version: 3.2.0
 ---
 # shaping — One question, one answer
 
-A shaping is a separate editable research artifact: `.riel/shapings/<slug>.md`.
+A shaping is a separate editable research artifact at `.riel/shapings/<slug>.md`.
 It asks ONE question and answers it. It is not a Definition, contains no
 execution cursor and never records task progress. A task whose decision is
-already settled skips it.
-
-Several shapings coexist: one per question, one per track of a project. A run
-binds exactly one of them, and a PR delivers that one answer.
+already settled skips it. Several shapings coexist; a run normally binds exactly
+one of them (the engine's one exception is under `Handoff`).
 
 ## Format
 
 `riel-shaping/v3`: the title `# Shaping: <name>`, the marker carrying its uid
-`<!-- riel-shaping/v3 id:shp_xxxxxxxx -->`, then seven sections in this order:
-
-| section | role |
-|---|---|
-| `## Question` | the one question, ONE line, ONE `?` |
-| `## Answer` | the resolution, ONE line, no `?`, backed by a finding or the owner |
-| `## Findings` | what was learned: `### F#` dossiers, each with its source |
-| `## Facts` | what the design must respect (the Contract's Constraints) |
-| `## Not wanted` | what we do NOT want, and why it lost (`A#` with verdict) |
-| `## What we want` | the commission: We need · Claim seeds · Scope |
-| `## Open` | LAST — the residue: what could not be closed, with its cheapest test |
-
-Open goes last because it is what remains after the answer, the evidence and
-the commission. The order is enforced.
+`<!-- riel-shaping/v3 id:shp_xxxxxxxx -->` before any `##`, then seven sections
+in this fixed order: `Question`, `Answer`, `Findings`, `Facts`, `Not wanted`,
+`What we want`, `Open`. Open goes last because it is the residue — what remains
+after the answer, the evidence and the commission.
 
 The uid is the shaping's identity: it survives a rename, and a run binds by
-uid + path + sha256. `shape new` mints a fresh one when it renders the skeleton;
+uid + path + sha256. `shape new` mints a fresh uid when rendering the skeleton;
 a project system may supply its own with `params=["id=shp_…"]`. Two files
 sharing one uid are refused: an id identifies one question.
 
 ## Authoring guard
 
-`shape validate` REFUSES a shaping that still carries `{{placeholder}}` text and
-names every field left to author. A skeleton is not research: fill it, or no run
-can bind to it. Placeholders inside HTML comments are documentation and do not
-count.
+`shape validate` REFUSES a shaping that still carries `{{placeholder}}` text
+(the template's names include `{{question}}`, `{{answer}}`, `{{source_ref}}`,
+`{{confidence}}`) and names every field left to author. Placeholders inside
+HTML comments are documentation and do not count. A skeleton is not research:
+fill it, or no run can bind to it. Frontmatter is not part of a shaping; use
+the marker line.
 
 ## Question and Answer
 
 `## Question` is ONE line with ONE question mark. Two questions are two
-shapings: a run that answers two questions cannot be delivered as one PR.
-
-`## Answer` is ONE line, with no `?` — a question is not an answer — and it must
+shapings — one run delivers one PR. `## Answer` is ONE line, no `?`, and must
 cite its backing: `— supported by F1` (a finding that exists) or
-`— decided by: owner`. An answer with neither is an opinion, and validation
-refuses it. Whether the answer truly addresses the question is a review
-judgment, not something a validator can decide.
+`— decided by: owner`. An answer with neither is an opinion and fails
+validation. Whether the answer truly addresses the question is a review
+judgment, not something a validator decides. The Answer is the resolution, not
+the deliverable — what must be built goes in `## What we want`.
 
-The Answer is the resolution, not the deliverable. What must be built goes in
-`## What we want`.
+## Findings and sources
 
-## Findings as dossiers
-
-Each finding is a `### F#` subsection: the heading is the citable claim on ONE
+Each finding is a `### F#` dossier: the heading is the citable claim on ONE
 line, the body is its support, and `— source: …, confidence …` names the
-evidence. A finding may carry its own `#### Diagram`.
+evidence (`confidence` is free text such as `high`, `med`, `low`). A finding may
+carry its own `#### Diagram`. The frozen Basis copies heading, source and
+confidence — never the body or diagram. Facts derive constraints and never
+create competing `F#` ids; HTML comments are documentation, never findings.
+Clause separators accept ` — `, ` -- ` and ` – `.
 
-    ### F1: one file holds the Definition and the State
-    The cut is `## Metadata`; everything above it is authored, everything below
-    is engine-written.
-    — source: repo@2b1979a:hermes_plugin/riel/engine/run.py:442-452#_split_definition, confidence high
+Source formats verified against the worktree:
 
-    #### Diagram
-    ```mermaid
-    flowchart TD
-      A["runs/slug.md"] --> B["Definition"]
-      A --> C["State + Evidence"]
-    ```
+- `repo@<rev>:<path>:<lines>#<symbol>` — `repository@` is an alias (both verify).
+  A concrete `<rev>` (not `HEAD`, e.g. a commit sha) is read with
+  `git show <rev>:<path>`, immutable even if the worktree changes; `HEAD` or no
+  rev reads the current worktree. Line range is optional.
+- local `<path>:<line>[-<line>][#<symbol>]` — worktree-relative, reads the
+  worktree; paths escaping the worktree fail.
+- non-file sources are accepted without file checks: URLs (`http:`, `https:`,
+  `ftp:`, anything containing `://`) and prefixes `cmd:`, `command:`,
+  `benchmark:`, `bench:`, `url:`, `issue:`, `pr:`, `note:`, `env:`, `doc:`,
+  `docs:`, `spec:`, `rfc:`, `test:`, `log:`, `mailto:`.
 
-The frozen Basis copies the heading, the source and the confidence — never the
-body or the diagram, so a delegated slice stays small.
+A missing file, worktree escape, out-of-range line or missing `#symbol` (matched
+at word boundaries: `run` does not match `run_verb`) is an ERROR. A symbol found
+in the file but outside the cited line window is a WARN (exit 0). A finding
+without any `— source:` is an error.
 
-Facts derive constraints from findings and do not create competing `F#` ids.
-HTML comments are documentation, never findings. Only dossiers are read. Clause
-separators accept ` — `, ` -- `, and ` – `.
+## What gets verified where
 
-Pin repository evidence to its observed commit and symbol:
-`repo@057dc31:path/to/file.py:694-718#symbol` (or worktree-relative
-`path/to/file.py:694-718#symbol`). `shape validate` and `run activate` verify
-repository source references against the actual worktree: a missing file,
-worktree-escaping path, out-of-range line numbers, or missing `#symbol` fails
-validation; a `#symbol` found in the file outside the cited line range emits a
-warning; non-file sources (URLs, `cmd:`, `benchmark:`, etc.) are accepted without
-file checks. The commit fixes what was investigated; path and symbol make later
-drift findable. Before activation, re-read the reference against current HEAD. A
-passed benchmark with command and output belongs here. An execution assertion
-about the future implementation belongs in the Contract's Claims instead.
+Which verbs check the sources depends on the verb:
+
+| Verb | Verifies `— source:` |
+|---|---|
+| `shape validate [PATH]` | yes |
+| `run validate` (its bound shaping) | yes, since 5.1.0 |
+| `run activate` / `run rebase` | yes |
+| `project validate` / `project status` | yes (every node's shaping; invalid shaping fails the command) |
+| `run status` / `run list` / `note` | no — hot paths only resolve the bound shaping by index |
+
+Pin repository evidence to the observed commit; before activation, re-read the
+reference against current HEAD. A passed benchmark with command and output
+belongs here; an assertion about future implementation belongs in the Contract's
+Claims.
 
 ## Not wanted, and what stays open
 
-`## Not wanted` records kept, discarded and deferred options with reasons. Only
-the surviving rationale reaches the Contract's `### Why`; the rejected ones stay
-here so the next session does not re-litigate them.
-
-`## Open` is the residue. Each item names the cheapest test that settles it, on
-the SAME line (`— settled by:`). The handoff must resolve it, transfer it to the
-Contract's Open with `riel_note`, or put it out of scope — the engine does not
-transfer it automatically, so a question can disappear if the author skips it.
-
-## Authoring outside Riel
-
-Riel explains the format and validates it; it never authors a shaping.
-`riel_shape(verb="new")` RENDERS the skeleton to stdout. The writing path is an
-editor, a project system, an MCP server, an API or a copy-paste:
-
-1. Render or copy the skeleton; keep the marker and its uid.
-2. Write the bytes to `.riel/shapings/<slug>.md` in the target worktree.
-3. `riel_shape(verb="validate", file=".riel/shapings/<slug>.md")`.
-4. Declare it in the run under `### Shaping`, then activate.
-
-The bytes are the contract: a shaping produced anywhere is the same Markdown,
-so any transport that preserves them works. Riel does not fetch, and nothing
-downloaded activates itself.
+`## Not wanted` records kept, discarded and deferred options with reasons
+(`- A1: … — verdict: kept | discarded: <why> | deferred: <why>`). Only the
+surviving rationale reaches the Contract's `### Why`; rejected options stay
+here so the next session does not re-litigate them. `## Open` is the residue:
+each item names the cheapest test that settles it on the SAME line
+(`— settled by:`). The handoff must resolve it, transfer it to the Contract's
+Open with `riel_note`, or put it out of scope — the engine does not transfer it
+automatically.
 
 ## Handoff into the Contract
 
-`## Answer` feeds the Objective's rationale (`### Why`). `## What we want`
-supplies the three things the Definition needs: `We need` seeds the Objective,
-`Claim seeds` become the pre-registered `P#`, and `Scope` becomes Constraints
-and DO NOT. Authoring the exact Definition remains deliberate: no generator
-invents nodes, paths or gates from prose.
+`## Answer` feeds the Objective's rationale (`### Why`); `## What we want`
+supplies `We need` (seeds Objective), `Claim seeds` (become `P#`) and `Scope`
+(becomes Constraints and DO NOT). Authoring the exact Definition stays
+deliberate: no generator invents nodes, paths or gates from prose.
 
 The run declares its shaping under `## Context`:
 
     ### Shaping
     - shaping: .riel/shapings/storage.md
 
-A uid works too (`- shaping: shp_xxxxxxxx`). At activation Riel validates that
-shaping, resolves all `shaping:F#` anchors against it, copies the referenced
-findings into the run's frozen Basis, and records path, uid and sha256 in
-Metadata. Delegated slices receive those frozen findings rather than a
-reference to the parent's mutable workspace.
+A uid (`- shaping: shp_xxxxxxxx`) works too. At activation Riel validates that
+shaping (including sources), resolves every `shaping:F#` anchor against it,
+copies the referenced findings into the frozen `### Basis`, and records path,
+uid and sha256 in Metadata. Delegated slices receive those frozen findings.
 
-Editing the bound shaping marks the run stale and requires rebase. Editing a
-sibling shaping does not: it is another track's evidence.
+**Exception — a run with no shaping.** The engine allows activating a run with
+no `### Shaping` — `shaping_sha256: none` — ONLY when no claim anchors
+`shaping:F#`. If a claim anchors `shaping:F#` and no shaping is bound,
+activation refuses. A node of a project still needs a shaping, because project
+nodes are shapings.
+
+Editing the bound shaping marks the run stale (exit 3) and requires `rebase`,
+which REOPENS ALL gates and claims. Editing a sibling shaping does not — it is
+another track's evidence.
+
+## Authoring outside Riel
+
+Riel explains the format and validates it; it never authors a shaping.
+`riel_shape(verb="new")` RENDERS the skeleton to stdout. The writing path is an
+editor, a project system, an MCP server, an API or a copy-paste: render/copy
+the skeleton (keep the marker and uid), write `.riel/shapings/<slug>.md` in the
+target worktree, `riel_shape(verb="validate", file=…)`, declare it in the run.
 
 ## No legacy support
 
-Only `riel-shaping/v3` is read. A v1 or v2 shaping is refused, not converted:
+Only `riel-shaping/v3` is read. A v1 or v2 shaping is refused, not converted;
 there is no converter and no migration path. A loose `.riel/shaping.md` is not
-read at all — shapings live in `.riel/shapings/`. Re-author the source in v3: the
-Answer, `Not wanted`, `What we want` and the dossier findings are authored
-decisions, not something a tool can invent from old prose.
+read at all — shapings live in `.riel/shapings/`. Re-author the source in v3:
+Answer, `Not wanted`, `What we want` and findings are authored decisions.

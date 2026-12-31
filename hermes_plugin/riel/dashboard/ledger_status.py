@@ -13,10 +13,10 @@ Two answers, two shapes:
 * `read_run(worktree, slug)` → ONE contract: its verbatim markdown (capped)
   for the dialog plus the engine's own status object.
 
-The engine is reached the SAFE way — in-process, through the tools' loader
-(explicit worktree, explicit sinks) — never a subprocess, and never a raw
-path: the worktree is symlink-resolved and every contract file must land
-inside it after resolution.
+The engine is reached through `tools._engine_call` — in-process when the
+engine loads (explicit worktree, explicit sinks), with the same `--worktree`
+bounded subprocess fallback otherwise — never a raw path: the worktree is
+symlink-resolved and every contract file must land inside it after resolution.
 
 Never raises: the caller is an HTTP route and the chip must degrade to
 "no contracts" instead of a 500.
@@ -119,37 +119,38 @@ def _contract_paths(root: str) -> list:
     return out
 
 
-def _engine_list(root: str) -> dict:
-    """The engine's `run list` object, `{}` with `error` when it fails."""
+def _engine_list(root: str, timeout: int = TIMEOUT_SECS) -> dict:
+    """The engine's `run list` object, `{}` with `error` when it fails.
+
+    Calls `tools._engine_call(["run", "list", "--no-todos"], root, timeout=…)`
+    directly: no tool wrapper, no TodoStore in chip polls, bounded by `timeout`.
+    """
     try:
-        payload = json.loads(tools.riel_run({"verb": "list", "worktree": root}))
+        code, out, err = tools._engine_call(
+            ["run", "list", "--no-todos"], root, timeout=timeout)
     except Exception as exc:
         return {"error": f"the engine's list call failed: {exc}"}
-    if payload.get("error"):
-        return {"error": payload["error"]}
-    if payload.get("exit_code") != 0:
-        return {"error": (payload.get("stderr") or "").strip() or "the engine's list call failed"}
+    if code != 0:
+        return {"error": (err or "").strip() or "the engine's list call failed"}
     try:
-        listing = json.loads(payload.get("stdout") or "{}")
+        listing = json.loads(out or "{}")
     except ValueError:
         return {"error": "the engine's list call did not return JSON"}
     return listing if isinstance(listing, dict) else {
         "error": "the engine's list call did not return an object"}
 
 
-def _engine_status(root: str, slug: str) -> dict:
+def _engine_status(root: str, slug: str, timeout: int = TIMEOUT_SECS) -> dict:
     """One contract's `run status` object, `{}` with `error` when it fails."""
     try:
-        payload = json.loads(tools.riel_run(
-            {"verb": "status", "worktree": root, "run": slug}))
+        code, out, err = tools._engine_call(
+            ["run", "status", "--run", slug, "--no-todos"], root, timeout=timeout)
     except Exception as exc:
         return {"error": f"the engine's status call failed: {exc}"}
-    if payload.get("error"):
-        return {"error": payload["error"]}
-    if payload.get("exit_code") != 0:
-        return {"error": (payload.get("stderr") or "").strip() or "the engine's status call failed"}
+    if code != 0:
+        return {"error": (err or "").strip() or "the engine's status call failed"}
     try:
-        state = json.loads(payload.get("stdout") or "{}")
+        state = json.loads(out or "{}")
     except ValueError:
         return {"error": "the engine's status call did not return JSON"}
     return state if isinstance(state, dict) else {
@@ -157,19 +158,16 @@ def _engine_status(root: str, slug: str) -> dict:
 
 
 def _pending(state: dict, key: str, done_value: str) -> int:
+    """Pending count for one register — dict id→word, else 0 (no legacy shims)."""
     register = state.get(key)
     if isinstance(register, dict):
         return sum(1 for v in register.values() if v != done_value)
-    if isinstance(register, list):
-        return sum(1 for v in register
-                   if not (isinstance(v, dict) and v.get("status") == done_value))
     return 0
 
 
 def _is_active(state: dict) -> bool:
-    if state.get("status") == "active":
-        return True
-    return bool(state.get("active") is True or state.get("revision"))
+    """The engine says `status: "active"`; a draft is never active."""
+    return state.get("status") == "active"
 
 
 def _mtime(path) -> tuple:
@@ -197,7 +195,7 @@ def read_runs(worktree: str, timeout: int = TIMEOUT_SECS) -> dict:
     paths = _contract_paths(root)
     if not paths:
         return report
-    listing = _engine_list(root)
+    listing = _engine_list(root, timeout=timeout)
     if listing.get("error"):
         report["error"] = listing["error"]
         return report
@@ -249,9 +247,9 @@ def read_runs(worktree: str, timeout: int = TIMEOUT_SECS) -> dict:
 def read_run(worktree: str, slug: str = "", timeout: int = TIMEOUT_SECS) -> dict:
     """ONE contract, verbatim + the engine's status — or `present: False`.
 
-    `timeout` bounds the engine call (the tools layer enforces it); the read
-    itself is bounded by `MAX_RUN_CHARS`. A worktree without that contract is
-    a normal answer, not an error.
+    `timeout` bounds the engine `run status` call (`_engine_status` passes it
+    to `tools._engine_call`); the read itself is bounded by `MAX_RUN_CHARS`.
+    A worktree without that contract is a normal answer, not an error.
     """
     root, error = _resolve(worktree)
     report = _blank(root)
@@ -285,5 +283,5 @@ def read_run(worktree: str, slug: str = "", timeout: int = TIMEOUT_SECS) -> dict
     report["slug"] = name
     report["markdown"] = text
     report["chars"] = len(text)
-    report["status"] = _engine_status(root, name)
+    report["status"] = _engine_status(root, name, timeout=timeout)
     return report

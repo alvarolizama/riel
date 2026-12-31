@@ -78,47 +78,64 @@ def _recorded(key: Optional[str]) -> Optional[str]:
 
 def session_cwd(key: Optional[str] = None, preferred: Optional[str] = None,
                 recorded: bool = True) -> Optional[str]:
-    """The session's worktree, or ``None`` when nothing knows it.
+    """The session's worktree, the exact order resolved per call.
 
     Order: an explicit caller *preferred* value (the prompt section's payload)
-    → the session's recorded cwd → ``TERMINAL_CWD`` → ``None``. Blank and
-    relative values are normalized to absolute paths so a subprocess never
+    → the session's recorded cwd (``get_session_cwd(key)`` when ``recorded`` and
+    *key* is present, else ``get_session_cwd(None)``) → ``TERMINAL_CWD`` → the
+    process cwd (``os.getcwd()``). A missing recorded value never short-circuits
+    the chain: the env var and finally the process cwd are still tried. Blank
+    and relative values are normalized to absolute paths so a subprocess never
     resolves them against its own cwd.
 
-    ``recorded=False`` is for the prompt section: it renders for ONE session
-    from a payload that already carries that session's cwd, and in a gateway
-    multiplexing several profiles a `get_session_cwd(None)` could answer for
-    whichever session happens to be focused.
+    ``recorded=False`` skips the session store: for a payload that already
+    carries its own cwd, a `get_session_cwd(None)` in a multiplexed gateway
+    could answer for whichever session happens to be focused.
     """
     sources = [preferred]
-    if recorded and key:
-        recorded_value = _recorded(key)
-        if not recorded_value:
-            return None
-        text = str(recorded_value).strip()
-        return os.path.abspath(os.path.expanduser(text))
     if recorded:
-        sources.append(_recorded(key))
+        sources.append(_recorded(key) if key else _recorded(None))
     sources.append(os.environ.get("TERMINAL_CWD"))
+    sources.append(os.getcwd())
     for raw in sources:
         text = str(raw or "").strip()
         if text:
             return os.path.abspath(os.path.expanduser(text))
-    return None
+    return os.path.abspath(os.getcwd())
 
 
 def worktree(kwargs: Optional[dict] = None, explicit: Optional[str] = None,
              preferred: Optional[str] = None) -> str:
-    """The worktree a call belongs to: explicit → session → process cwd."""
+    """The worktree a call belongs to; NEVER the empty string.
+
+    Order: an explicit caller value wins → *preferred* → the recorded session
+    cwd looked up by each identifier Hermes puts on the call, in order
+    ``task_id``, ``session_id``, ``session_key`` (the first non-empty cwd wins;
+    `task_id` often has no recorded cwd while `session_id` does) →
+    ``TERMINAL_CWD`` when it is a non-empty string → the process cwd
+    (``os.getcwd()``).
+    """
     text = str(explicit or "").strip()
     if text:
         return os.path.abspath(os.path.expanduser(text))
-    key = (kwargs or {}).get("task_id") or (kwargs or {}).get("session_key")
-    resolved = session_cwd(key, preferred=preferred)
-    if resolved:
-        return resolved
-    if key:
-        return ""  # an explicit session identity without cwd never guesses
+    preferred_text = str(preferred or "").strip()
+    if preferred_text:
+        return os.path.abspath(os.path.expanduser(preferred_text))
+    kwargs = kwargs or {}
+    for ident in ("task_id", "session_id", "session_key"):
+        key = kwargs.get(ident)
+        if key is None:
+            continue
+        key_text = str(key).strip()
+        if not key_text:
+            continue
+        value = _recorded(key_text)
+        resolved = str(value or "").strip()
+        if resolved:
+            return os.path.abspath(os.path.expanduser(resolved))
+    env_cwd = os.environ.get("TERMINAL_CWD")
+    if isinstance(env_cwd, str) and env_cwd.strip():
+        return os.path.abspath(os.path.expanduser(env_cwd))
     return os.getcwd()
 
 
@@ -155,15 +172,13 @@ def error(message: str, tool: str = "", worktree: str = "", **fields) -> dict:
     return payload
 
 
-# `riel_note`'s structural rule, shared by the schema (``schemas.py``) and the
-# wrapper (``tools.py``) so the two cannot drift — both derive from
-# ``engine/params.py`` and re-type nothing: a parameter the engine's CLI takes
-# more than once (``repeat: True``) reaches the tool as ONE array under the
-# plural name (``claim`` → ``claims``, ``gate`` → ``gates``) and the wrapper
-# expands it into repeated flags. The engine-owned ``exit_code`` is not a
-# declaration entry at all in 2.0 — the engine records it from the command it
-# actually ran.
-NOTE_FORBIDDEN = ("exit_code",)
+# `riel_note`'s parameters are declared once in ``engine/params.py`` and reach
+# the tool as-is (a ``repeat: True`` entry becomes ONE array under the plural
+# name: ``claim`` → ``claims``, ``gate`` → ``gates``).
+def note_params(params_module=None) -> list:
+    """The declared `riel_note` parameters, straight from ``params.py``."""
+    module = params_module or sibling("riel_engine_params", "engine/params.py")
+    return list(module.NOTE_PARAMS)
 
 
 def note_caller_name(param: dict) -> str:

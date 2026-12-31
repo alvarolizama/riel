@@ -88,21 +88,38 @@ and confidence — never the body or the diagram — so a slice stays small.
 Only dossiers are parsed; the old one-line bullet register is not read. Clause
 separators accept ` — `, ` -- `, and ` – `.
 
-Repository evidence should record `repository@observed-commit:path:lines#symbol`
-(or worktree-relative `path:lines#symbol`). URLs include a retrieval date.
-Benchmarks identify exact command and output. The observed commit pins what was
-investigated; it does not imply current code is unchanged. A reference being
-syntactically valid establishes location, not truth.
+Repository evidence should record `repo@observed-commit:path:lines#symbol` (`repository@`
+is an accepted alias; both verify identically) or worktree-relative
+`path:lines#symbol`. URLs include a retrieval date. Benchmarks identify exact command and
+output. The observed commit pins what was investigated; it does not imply current code is
+unchanged. A reference being syntactically valid establishes location, not truth.
 
-`shape validate` and `run activate` verify repository source references
-(`repo@<rev>:<path>[:start[-end]][#symbol]` and local
-`<path>:start[-end][#symbol]`) against the actual worktree:
+Which verbs verify sources:
+
+- `shape validate [PATH]` — verifies;
+- `run validate` — verifies the linked shaping since 5.1.0;
+- `run activate` and `run rebase` — verify the linked shaping;
+- `project validate` and `project status` — verify every node's shaping through the
+  validated index; an invalid shaping makes the command fail;
+- `run status`, `run list` and `note` — do NOT revalidate shaping sources in their hot
+  path (they resolve the bound shaping by index only).
+
+`shape validate` and the other verifying verbs check repository source references
+(`repo@<rev>:<path>[:start[-end]][#symbol]`, the `repository@` alias, and local
+`<path>:start[-end][#symbol]`) against the worktree and repository:
 
 - missing files, paths escaping the worktree, out-of-range line numbers, or a
-  missing `#symbol` in the target file FAIL validation;
-- a `#symbol` found in the file outside the cited line range emits a warning;
-- non-file sources (URLs, `cmd:`, `benchmark:`, etc.) are accepted without file
-  checks.
+  missing `#symbol` in the target file FAIL validation (a finding without any `— source:`
+  is also a hard error);
+- symbol matching is at word boundaries (`run` never matches `run_verb`);
+- a `#symbol` found in the file but outside the cited line range emits a WARN (exit 0);
+- a concrete `<rev>` other than `HEAD` is read with `git show <rev>:<path>` (immutable
+  even if the worktree changes); `HEAD` or no rev reads the current worktree (so an
+  uncommitted new file works);
+- non-file sources are accepted without file checks: URLs (`http:`, `https:`, `ftp:`,
+  any source containing `://`) and prefixes `cmd:`, `command:`, `benchmark:`, `bench:`,
+  `url:`, `issue:`, `pr:`, `note:`, `env:`, `doc:`, `docs:`, `spec:`, `rfc:`, `test:`,
+  `log:`, `mailto:` (case-insensitive).
 
 ## Identity, location and revision
 
@@ -126,15 +143,22 @@ Findings into a frozen `### Basis` inside the Contract's Context, carrying
 source, confidence, uid and shaping hash into slices without a dependency on the
 parent's shaping file.
 
+The engine's one exception to "a run binds one shaping": a run with no `###
+Shaping` declaration validates and activates with `shaping_sha256: none` ONLY
+when no claim anchors `shaping:F#`. If any claim anchors `shaping:F#` and no
+shaping is bound, activation refuses. A project node still requires a shaping,
+because project nodes are shapings.
+
 Open questions must be resolved, explicitly transferred into the Contract's Open
 (`riel_note`), or named out of scope. The engine does NOT transfer them
 automatically: the handoff is the author's obligation.
 
 `definition_sha256` covers the Definition including Basis; `shaping_sha256` pins
 the bound research. An edit to either makes the active run stale until explicit
-`rebase`, which advances the revision. Editing a SIBLING shaping never makes this
-run stale. Evidence from older revisions remains for audit but no longer
-satisfies current claims or gates.
+`rebase`, which advances the revision and REOPENS ALL gates and claims (every
+gate must be re-run). Editing a SIBLING shaping never makes this run stale.
+Evidence from older revisions remains for audit but no longer satisfies current
+claims or gates.
 
 ## Authoring outside Riel
 

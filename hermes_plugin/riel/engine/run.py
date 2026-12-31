@@ -50,18 +50,19 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
+import zlib
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 RUN_FORMAT = "riel-run/v1"
 
 RIEL_DIR = ".riel"
@@ -95,10 +96,14 @@ CLOSED_VERBS = ("READ", "EDIT", "CREATE", "RUN", "VERIFY", "ASK")
 DENSE_RE = re.compile(r"[✓?]\d+|↔|⇒|⊕|λ|Σ")
 VERIFY_CMD = os.environ.get("RIEL_MMDC", "mmdc")
 MMDC_TIMEOUT = float(os.environ.get("RIEL_MMDC_TIMEOUT", "20"))
-NOTE_TIMEOUT = float(os.environ.get("RIEL_NOTE_TIMEOUT", "120"))
+try:
+    NOTE_TIMEOUT = float(os.environ.get("RIEL_NOTE_TIMEOUT", "120"))
+except ValueError:  # invalid env never breaks import; the per-call resolver wins
+    NOTE_TIMEOUT = 120.0
 NOTE_SNIPPET_CHARS = 240
 NOTE_FAILURE_TAIL_CHARS = 3000
 STUCK_THRESHOLD = 3
+CORE_MAX = 2
 MAX_BACKUPS = 3
 
 
@@ -898,76 +903,131 @@ def _unquote_git_path(raw):
     return raw
 
 
-def _git_state(worktree):
-    """Return {head, tree_sha, files, test_files} for a git worktree, or None."""
+def _blob_sha_file(path):
+    """Git's blob object id for one worktree path, or a sentinel token.
+
+    `git hash-object` would need a subprocess per batch (and chokes on
+    dangling symlinks); computing the blob header directly keeps `_git_state`
+    at three git processes and is byte-identical to what the index stores.
+    """
     try:
-        inside = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
+        if os.path.islink(path):
+            data = os.readlink(path).encode("utf-8", "surrogateescape")
+            h = hashlib.sha1()
+            h.update(b"blob %d\0" % len(data))
+            h.update(data)
+            return h.hexdigest()
+        if not os.path.isfile(path):
+            return "MISSING"
+        size = os.path.getsize(path)
+        h = hashlib.sha1()
+        h.update(b"blob %d\0" % size)
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return "UNREADABLE"
+
+
+def _git_state(worktree):
+    """Return {head, tree_sha, files, test_files, blobs} for a git worktree, or None.
+
+    `tree_sha` is a PURE function of the worktree's CONTENT — tracked files
+    (their index blob, overridden by the working-tree blob when dirty) plus
+    untracked files not ignored by .gitignore, excluding `.riel/` and `.git/`.
+    It is independent of HEAD's sha and of git's M/?? status codes, so a
+    `git commit` (even --allow-empty) never makes passing evidence dirty.
+    Three git processes at most: rev-parse, ls-files, status.
+    """
+    try:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree",
+             "--show-toplevel", "HEAD"],
             cwd=worktree, capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if inside.returncode != 0 or inside.stdout.strip() != "true":
+    lines = head_proc.stdout.splitlines()
+    if len(lines) < 2 or lines[0].strip() != "true":
         return None
+    top_proc_ok = bool(lines[1].strip())
+    if not top_proc_ok:
+        return None
+    toplevel = os.path.realpath(lines[1].strip())
+    if head_proc.returncode == 0 and len(lines) >= 3:
+        head = lines[2].strip()
+    else:
+        head = "UNBORN"
     try:
-        top_proc = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=worktree, capture_output=True, text=True, timeout=5,
-        )
-        head_proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+        ls_proc = subprocess.run(
+            ["git", "ls-files", "-s", "-z"],
             cwd=worktree, capture_output=True, text=True, timeout=5,
         )
         stat_proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-uall", "--", "."],
+            ["git", "status", "--porcelain=v1", "-uall", "-z", "--", "."],
             cwd=worktree, capture_output=True, text=True, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if top_proc.returncode != 0 or stat_proc.returncode != 0:
+    if ls_proc.returncode != 0 or stat_proc.returncode != 0:
         return None
-    toplevel = os.path.realpath(top_proc.stdout.strip())
     real_wt = os.path.realpath(worktree)
-    head = head_proc.stdout.strip() if head_proc.returncode == 0 else "UNBORN"
+
+    def _is_state_path(rel_path):
+        norm = rel_path.replace("\\", "/")
+        return (norm == RIEL_DIR or norm.startswith(RIEL_DIR + "/")
+                or norm == ".git" or norm.startswith(".git/"))
+
+    blobs = {}
+    for rec in ls_proc.stdout.split("\0"):
+        if not rec:
+            continue
+        meta, sep, path = rec.partition("\t")
+        if not sep:
+            continue
+        parts = meta.split()
+        if len(parts) < 3 or parts[2] != "0":
+            continue
+        wt_rel = path.replace(os.sep, "/")
+        if _is_state_path(wt_rel):
+            continue
+        blobs[wt_rel] = parts[1]
 
     entries = []
-    for line in stat_proc.stdout.splitlines():
-        if len(line) < 4:
+    tokens = stat_proc.stdout.split("\0")
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i]
+        i += 1
+        if len(rec) < 4:
             continue
-        status = line[:2]
-        raw_path = line[3:]
-        if " -> " in raw_path and ("R" in status or "C" in status):
-            raw_path = raw_path.split(" -> ", 1)[1]
+        status = rec[:2]
+        raw_path = rec[3:]
+        if "R" in status or "C" in status:
+            # -z puts the source path in the NEXT token for renames/copies.
+            if i < len(tokens):
+                i += 1
         rel_top = _unquote_git_path(raw_path)
         abs_p = os.path.join(toplevel, rel_top)
         wt_rel = os.path.relpath(abs_p, real_wt).replace(os.sep, "/")
         if wt_rel == ".." or wt_rel.startswith("../"):
             continue
-        if wt_rel == RIEL_DIR or wt_rel.startswith(RIEL_DIR + "/"):
+        if _is_state_path(wt_rel):
             continue
         entries.append((status, wt_rel))
+        fp = os.path.join(real_wt, wt_rel)
+        if os.path.islink(fp) or os.path.isfile(fp):
+            blobs[wt_rel] = _blob_sha_file(fp)
+        else:
+            blobs.pop(wt_rel, None)
 
     h = hashlib.sha256()
-    h.update((head + "\n").encode("utf-8"))
-    for status, path in sorted(entries, key=lambda x: (x[1], x[0])):
-        fp = os.path.join(real_wt, path)
-        if os.path.islink(fp):
-            fhash = "SYMLINK:" + os.readlink(fp)
-        elif os.path.isfile(fp):
-            fh_h = hashlib.sha256()
-            try:
-                with open(fp, "rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        fh_h.update(chunk)
-                fhash = fh_h.hexdigest()
-            except OSError:
-                fhash = "UNREADABLE"
-        else:
-            fhash = "MISSING"
-        h.update("{}\t{}\t{}\n".format(status, path, fhash).encode("utf-8"))
+    for path in sorted(blobs):
+        h.update("{}\t{}\n".format(path, blobs[path]).encode("utf-8"))
 
     changed_paths = sorted({path for _status, path in entries})
     test_files = [p for p in changed_paths if _is_test_path(p)]
@@ -976,6 +1036,7 @@ def _git_state(worktree):
         "tree_sha": h.hexdigest()[:12],
         "files": changed_paths,
         "test_files": test_files,
+        "blobs": blobs,
     }
 
 
@@ -1049,17 +1110,19 @@ _NON_FILE_SOURCE_RE = re.compile(
 
 
 def _parse_source_ref(source):
-    """Parse `repo@rev:path[:L[-L]][#sym]` or `path:L[-L][#sym]` -> tuple or None."""
+    """Parse `repo@rev:path[:L[-L]][#sym]` (or repository@) / `path:L[-L][#sym]`.
+
+    Returns (rev, path, start, end, symbol) or None.
+    """
     s = (source or "").strip().strip("`").strip()
     if not s:
         return None
-    if s.startswith("repo@"):
-        m = re.match(
-            r"^repo@([^:\s]+):([^\s:#]+)(?::(\d+)(?:-(\d+))?)?(?:#([^\s,]+))?(?:\s|$)",
-            s,
-        )
-        if not m:
-            return None
+    m = re.match(
+        r"^(?:repo|repository)@([^:\s]+):([^\s:#]+)"
+        r"(?::(\d+)(?:-(\d+))?)?(?:#([^\s,]+))?(?:\s|$)",
+        s,
+    )
+    if m:
         return (
             m.group(1),
             m.group(2),
@@ -1084,13 +1147,51 @@ def _parse_source_ref(source):
     )
 
 
-def _check_finding_source(fid, source, worktree):
+def _symbol_pattern(symbol):
+    """A symbol happens at a word boundary, never inside a longer identifier."""
+    return re.compile(
+        r"(?<![A-Za-z0-9_])" + re.escape(symbol) + r"(?![A-Za-z0-9_])")
+
+
+def _cached_source_text(worktree, real_base, rel_path, rev, cache):
+    """(text, reason) for one source target; cached per (path, rev) per call.
+
+    A concrete rev (not HEAD) is read through `git show <rev>:<path>`; HEAD or
+    no rev reads the worktree, so a freshly created uncommitted file works.
+    """
+    use_rev = bool(rev) and rev.upper() != "HEAD"
+    key = (rel_path, rev if use_rev else "HEAD")
+    if key in cache:
+        return cache[key]
+    if use_rev:
+        try:
+            proc = subprocess.run(
+                ["git", "show", "{}:{}".format(rev, rel_path)],
+                cwd=worktree, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            res = (None, "unreadable at {} ({})".format(rev, exc))
+        else:
+            res = (proc.stdout, None) if proc.returncode == 0 else (
+                None, "not found at revision {}".format(rev))
+    else:
+        target = os.path.realpath(os.path.join(real_base, rel_path))
+        try:
+            with open(target, encoding="utf-8", errors="replace") as fh:
+                res = (fh.read(), None)
+        except OSError as exc:
+            res = (None, "unreadable ({})".format(exc))
+    cache[key] = res
+    return res
+
+
+def _check_finding_source(fid, source, worktree, cache=None):
     """Verify a local file/line/symbol `— source:` reference against `worktree`."""
     issues, warnings = [], []
     parsed = _parse_source_ref(source)
     if parsed is None:
         return issues, warnings
-    _rev, rel_path, start_line, end_line, symbol = parsed
+    cache = {} if cache is None else cache
+    rev, rel_path, start_line, end_line, symbol = parsed
     real_base = os.path.realpath(worktree)
     if os.path.isabs(rel_path):
         issues.append("{} source path escapes worktree: {}".format(fid, rel_path))
@@ -1100,14 +1201,20 @@ def _check_finding_source(fid, source, worktree):
     if rel == os.pardir or rel.startswith(os.pardir + os.sep):
         issues.append("{} source path escapes worktree: {}".format(fid, rel_path))
         return issues, warnings
-    if not os.path.isfile(target):
+    use_rev = bool(rev) and rev.upper() != "HEAD"
+    if not use_rev and not os.path.isfile(target):
         issues.append("{} source file not found in worktree: {}".format(fid, rel_path))
         return issues, warnings
-    try:
-        with open(target, encoding="utf-8", errors="replace") as fh:
-            file_text = fh.read()
-    except OSError as exc:
-        issues.append("{} source file unreadable ({}): {}".format(fid, rel_path, exc))
+    file_text, why = _cached_source_text(worktree, real_base, rel_path, rev, cache)
+    if file_text is None:
+        if use_rev:
+            issues.append(
+                "{} source file not found in revision {}: {} ({})".format(
+                    fid, rev, rel_path, why))
+        else:
+            issues.append(
+                "{} source file unreadable ({}): {}".format(fid, rel_path,
+                                                            why or "error"))
         return issues, warnings
     lines = file_text.splitlines()
     range_ok = True
@@ -1123,13 +1230,14 @@ def _check_finding_source(fid, source, worktree):
                 "{} source line range {}-{} out of bounds for {} (1..{})".format(
                     fid, start_line, end_line, rel_path, len(lines)))
     if symbol:
-        if symbol not in file_text:
+        sym_re = _symbol_pattern(symbol)
+        if not sym_re.search(file_text):
             issues.append(
                 "{} source symbol #{} not found in {}".format(fid, symbol, rel_path))
         elif start_line is not None and range_ok:
             hi = end_line if end_line is not None else start_line
             window = "\n".join(lines[start_line - 1:hi])
-            if symbol not in window:
+            if not sym_re.search(window):
                 warnings.append(
                     "{} source symbol #{} found in {} outside lines {}-{}".format(
                         fid, symbol, rel_path, start_line, hi))
@@ -1147,28 +1255,9 @@ def shaping_question(text):
     return _first_line(_section(text, "Question"))
 
 
-def shaping_answer(text):
-    """The ONE line that answers the Question (v3 `## Answer`)."""
-    return _first_line(_section(text, "Answer"))
-
-
-def shaping_title(text):
-    m = re.match(r"^#\s*Shaping:\s*(.+)$", text.lstrip(), re.M)
-    return m.group(1).strip() if m else ""
-
-
 def new_shaping_id():
     """A fresh uid. Riel mints it at RENDER time — it never authors a file."""
     return "shp_" + secrets.token_hex(4)
-
-
-def slugify(name):
-    """A filesystem-safe slug: ascii, lowercase, hyphenated, bounded."""
-    folded = unicodedata.normalize("NFKD", str(name or ""))
-    ascii_only = folded.encode("ascii", "ignore").decode("ascii").lower()
-    slug = re.sub(r"[^a-z0-9]+", "-", ascii_only).strip("-")
-    slug = re.sub(r"-{2,}", "-", slug)[:48].strip("-")
-    return slug or "shaping"
 
 
 def validate_shaping(text, worktree=None):
@@ -1225,12 +1314,14 @@ def validate_shaping(text, worktree=None):
         issues.append("duplicate finding id(s): {}".format(", ".join(dupes)))
     if not findings:
         issues.append("## Findings has no F# entries")
+    source_cache = {}
     for f in findings:
         if not f["source"]:
             issues.append("{} has no `— source:` — a finding without a "
                           "source is a hypothesis".format(f["id"]))
         elif worktree is not None:
-            s_issues, s_warnings = _check_finding_source(f["id"], f["source"], worktree)
+            s_issues, s_warnings = _check_finding_source(
+                f["id"], f["source"], worktree, cache=source_cache)
             issues.extend(s_issues)
             warnings.extend(s_warnings)
 
@@ -1373,16 +1464,22 @@ def _shaping_files(directory):
     return out
 
 
-def shapings_index(worktree):
+def shapings_index(worktree, validate=True):
     """[{path, rel, slug, id, question, findings, issues, warnings}] per shaping.
 
     The one place that reads the whole shapings/ directory: project validation,
     project status, uid uniqueness and the run's binding all consult this.
+    `validate=False` is the INDEX-ONLY mode: it resolves a shaping by uid/path
+    without validating findings or reading any referenced source, so status,
+    list and note stay cheap and never fail on a sibling shaping's prose.
     """
     out = []
     for path in _shaping_files(_worktree_paths(worktree)["shapings"]):
         text = _read_file(path)
-        issues, warnings = validate_shaping(text, worktree=worktree)
+        if validate:
+            issues, warnings = validate_shaping(text, worktree=worktree)
+        else:
+            issues, warnings = [], []
         out.append({
             "path": path,
             "rel": os.path.relpath(path, worktree),
@@ -1406,28 +1503,14 @@ def _shaping_declaration(definition_text):
     return ""
 
 
-def _declare_shaping(definition_text, rel):
-    """Write (or repoint) the `### Shaping` declaration inside ## Context."""
-    block = "### Shaping\n- shaping: {}\n\n".format(rel)
-    text = re.sub(r"### Shaping\n.*?(?=\n###\s|\n##\s|\Z)", "", definition_text,
-                  flags=re.S | re.M)
-    kw = re.search(r"### Context keywords\n.*?(?=\n###\s|\n##\s|\Z)",
-                   text, re.S | re.M)
-    if kw:
-        return text[:kw.end()] + "\n" + block + text[kw.end():].lstrip("\n")
-    ctx = re.search(r"^## Context[^\n]*\n", text, re.M)
-    if ctx:
-        return text[:ctx.end()] + "\n" + block + text[ctx.end():]
-    raise EngineError("no ## Context section to declare the shaping into")
-
-
-def _bound_shaping(worktree, definition_text=None, meta=None):
+def _bound_shaping(worktree, definition_text=None, meta=None, index=None):
     """(rel, id, abs_path) of the shaping this run belongs to; ("", "", "") if none.
 
     Identity first: an activated run binds by uid, so renaming the file keeps
     the binding. The Definition's `### Shaping` declaration is the authoring path.
     However the file was found, its uid must identify ONE shaping in the
-    directory.
+    directory. `index` (from shapings_index(validate=False)) is built ONCE per
+    command by the caller — never re-indexed per lookup.
     """
     meta = meta or {}
     want_id = str(meta.get("shaping_id") or "").strip()
@@ -1438,9 +1521,11 @@ def _bound_shaping(worktree, definition_text=None, meta=None):
             want_id = decl
         elif decl:
             want_path = decl
+    if index is None:
+        index = shapings_index(worktree, validate=False)
     rel = uid = abs_path = ""
     if want_id:
-        hits = [s for s in shapings_index(worktree) if s["id"] == want_id]
+        hits = [s for s in index if s["id"] == want_id]
         if hits:
             rel, uid, abs_path = hits[0]["rel"], hits[0]["id"], hits[0]["path"]
     if not rel and want_path:
@@ -1460,7 +1545,7 @@ def _bound_shaping(worktree, definition_text=None, meta=None):
                 "no shaping with id {} in .riel/shapings/".format(want_id))
         return "", "", ""
     if uid:
-        same = [s["rel"] for s in shapings_index(worktree) if s["id"] == uid]
+        same = [s["rel"] for s in index if s["id"] == uid]
         if len(same) > 1:
             raise EngineError(
                 "shaping id {} is not unique ({}) — one id identifies one "
@@ -1594,12 +1679,78 @@ def evidence_passes(ev):
     return ev["exit_code"] == 0 and not ev.get("partial", False)
 
 
+def _encode_scope_baseline(baseline):
+    raw = json.dumps(baseline or {}, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return base64.b64encode(zlib.compress(raw)).decode("ascii")
+
+
+def _decode_scope_baseline(value):
+    try:
+        raw = zlib.decompress(base64.b64decode(value))
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_scope_state(text):
+    """Baseline `{path: blob_sha}` from the runtime `## Scope` section, or None.
+
+    This section lives AFTER `## Evidence`, outside the hashed Definition, so
+    persisting the baseline never marks the contract stale. Runs without it
+    (legacy active contracts, or worktrees outside git) fall back to `git status`
+    paths for scope.
+    """
+    body = _section(text, "Scope")
+    if not body:
+        return None
+    for item in _bullets(body):
+        key, sep, value = item.partition(":")
+        if sep and key.strip() == "baseline_b64":
+            return _decode_scope_baseline(value.strip())
+    return None
+
+
+def _scope_delta(baseline, current):
+    """Paths whose content changed (or appeared/disappeared) since baseline."""
+    baseline = baseline or {}
+    current = current or {}
+    return {path for path in set(baseline) | set(current)
+            if baseline.get(path) != current.get(path)}
+
+
+def _scope_violations_for(baseline, git_info, allow_paths, deny_paths):
+    """Scope violations from the run's own diff vs its fixed baseline.
+
+    Diffing CONTENT against the activation/rebase baseline satisfies all three:
+    pre-existing dirty files nobody touched are not violations; committing a
+    file does not change its content blob so committing cannot launder a
+    violation; and reverting an out-of-scope edit back to the baseline removes
+    it from the delta so the run can recover without editing `.riel/` by hand.
+    """
+    if git_info is None:
+        return []
+    if baseline is not None:
+        paths = sorted(_scope_delta(baseline, git_info.get("blobs", {})))
+    else:
+        paths = git_info["files"]
+    return _scope_violations(paths, allow_paths, deny_paths)
+
+
+_NO_GIT = object()
+
+
 def load_state(worktree, require_active=False, require_exists=True, path=None,
-               run=None):
+               run=None, git_info=None):
     """Read + parse a contract → dict; clean EngineError on every refusal.
 
     `path` reads one specific file; `run` is a slug/path selector. With neither,
     the worktree's ONLY matching contract is resolved — several refuse.
+    `git_info=None` computes `_git_state`; passing an already-computed dict
+    reuses it (run list / run status / note capture git ONCE per verb). The
+    private `_NO_GIT` sentinel records a computed non-git worktree without
+    spawning git again.
     """
     if path is None:
         try:
@@ -1633,11 +1784,13 @@ def load_state(worktree, require_active=False, require_exists=True, path=None,
     if active and meta.get("shaping_sha256") not in (None, "none"):
         shaping_hash = meta["shaping_sha256"]
     allow_paths, deny_paths = _parse_scope_rules(definition_text)
-    git_info = _git_state(worktree)
-    scope_violations = (
-        _scope_violations(git_info["files"], allow_paths, deny_paths)
-        if git_info is not None else []
-    )
+    if git_info is _NO_GIT:
+        git_info = None
+    elif git_info is None:
+        git_info = _git_state(worktree)
+    scope_baseline = _parse_scope_state(text)
+    scope_violations = _scope_violations_for(
+        scope_baseline, git_info, allow_paths, deny_paths)
     st = {
         "path": run_path,
         # The contract's identity is its filename, the same slug `run=<slug>`
@@ -1664,6 +1817,7 @@ def load_state(worktree, require_active=False, require_exists=True, path=None,
         "allow_paths": allow_paths,
         "deny_paths": deny_paths,
         "scope_violations": scope_violations,
+        "scope_baseline": scope_baseline,
     }
     st["counted_evidence"] = [e for e in st["evidence"]
                               if active and e["revision"] == st["revision"]]
@@ -1675,10 +1829,12 @@ def load_state(worktree, require_active=False, require_exists=True, path=None,
     consecutive_failures = {g["id"]: 0 for g in st["gates"]}
     for ev in st["counted_evidence"]:
         for gid in ev["gates"]:
-            if ev["exit_code"] == 0:
+            if evidence_passes(ev):
                 consecutive_failures[gid] = 0
-            else:
+            elif not ev.get("partial") and ev["exit_code"] != 0:
                 consecutive_failures[gid] = consecutive_failures.get(gid, 0) + 1
+            # partial evidence (passed or failed) leaves the streak unchanged:
+            # only real complete evidence counts toward a stuck gate.
     st["consecutive_failures"] = consecutive_failures
     st["stuck_gates"] = {
         gid: count for gid, count in consecutive_failures.items()
@@ -1985,7 +2141,8 @@ def _validate_active_hashes(st, shaping_path):
 
 # ---------------------------------------------------------- rendering ----
 
-def _render_state_sections(meta, core, open_qs, evidence, current_phase):
+def _render_state_sections(meta, core, open_qs, evidence, current_phase,
+                           scope=None):
     lines = ["## Metadata", ""]
     for key in ("format", "revision", "activated", "definition_sha256",
                 "shaping", "shaping_id", "shaping_sha256"):
@@ -2033,6 +2190,9 @@ def _render_state_sections(meta, core, open_qs, evidence, current_phase):
                 lines.append("  out: {}".format(ev["out"]))
     else:
         lines.append("<!-- empty -->")
+    if scope is not None:
+        lines += ["", "## Scope", "",
+                  "- baseline_b64: {}".format(_encode_scope_baseline(scope))]
     return "\n".join(lines) + "\n"
 
 
@@ -2153,7 +2313,6 @@ def _run_new(args, out, err):
 
 
 def _run_validate(args, out, err):
-    paths = _worktree_paths(args.worktree)
     path = args.file or resolve_run(args.worktree, getattr(args, "run", None))
     text = _read_file(path)
     if not marker_present(text):
@@ -2166,11 +2325,18 @@ def _run_validate(args, out, err):
     nodes, edges, _reg = contract_graph(definition_text)
     basis = _parse_basis(definition_text)
     issues, warnings = [], []
+    index = shapings_index(args.worktree, validate=False)
     try:
-        _rel, _sid, shaping_path = _bound_shaping(args.worktree, definition_text, meta)
+        _rel, _sid, shaping_path = _bound_shaping(
+            args.worktree, definition_text, meta, index=index)
     except EngineError as exc:
         shaping_path = ""
         issues.append(str(exc))
+    if shaping_path and os.path.isfile(shaping_path):
+        shaping_issues, shaping_warnings = validate_shaping(
+            _read_file(shaping_path), worktree=args.worktree)
+        issues += shaping_issues
+        warnings += shaping_warnings
     definition_issues, definition_warnings = _check_definition(
         text, nodes, edges, shaping_path, active, basis,
         basis_only=bool(basis))
@@ -2199,14 +2365,15 @@ def _run_validate(args, out, err):
     return 0
 
 
-def _freeze_from_shaping(worktree, paths, definition_text, err, meta=None):
+def _freeze_from_shaping(worktree, definition_text, err, meta=None, index=None):
     """(definition, shaping_hash, findings, rel, uid) — or None after refusing.
 
     The run binds ONE shaping: its declaration (or its activated uid) resolves
     the file, the file is validated, and the referenced findings are frozen
     into the Basis. No shaping is allowed ONLY when no claim anchors into one.
     """
-    rel, sid, abs_path = _bound_shaping(worktree, definition_text, meta)
+    rel, sid, abs_path = _bound_shaping(worktree, definition_text, meta,
+                                        index=index)
     shaping_hash = "none"
     findings = []
     referenced = _referenced_finding_ids(definition_text)
@@ -2256,8 +2423,10 @@ def _run_activate(args, out, err):
                 .format(run_path, meta["revision"]))
         definition_text, _ = _split_definition(text)
         nodes, edges, _reg = contract_graph(definition_text)
+        index = shapings_index(args.worktree, validate=False)
         try:
-            _rel, _sid, shaping_path = _bound_shaping(args.worktree, definition_text)
+            _rel, _sid, shaping_path = _bound_shaping(
+                args.worktree, definition_text, index=index)
         except EngineError as exc:
             shaping_path = ""
             print("refusing activation — {}".format(exc), file=out)
@@ -2270,7 +2439,8 @@ def _run_activate(args, out, err):
             for issue in issues:
                 print("  - " + issue, file=out)
             return 1
-        frozen = _freeze_from_shaping(args.worktree, paths, definition_text, err)
+        frozen = _freeze_from_shaping(args.worktree, definition_text, err,
+                                      index=index)
         if frozen is None:
             return 1
         definition_text, shaping_hash, _findings, shaping_rel, shaping_uid = frozen
@@ -2284,8 +2454,10 @@ def _run_activate(args, out, err):
         if shaping_rel:
             meta["shaping"] = shaping_rel
             meta["shaping_id"] = shaping_uid
+        git_info = _git_state(args.worktree)
+        scope = git_info.get("blobs", {}) if git_info is not None else None
         body = definition_text + "\n" + _render_state_sections(
-            meta, [], [], [], None)
+            meta, [], [], [], None, scope=scope)
         _backup(run_path)
         _atomic_write(run_path, body, args.worktree)
     st = load_state(args.worktree, require_active=True, path=run_path)
@@ -2303,9 +2475,10 @@ def _run_rebase(args, out, err):
         old_revision = st["revision"]
         definition_text = st["definition_text"]
         nodes, edges, _reg = contract_graph(definition_text)
+        index = shapings_index(args.worktree, validate=False)
         try:
             _rel, _sid, shaping_path = _bound_shaping(
-                args.worktree, definition_text, st["meta"])
+                args.worktree, definition_text, st["meta"], index=index)
         except EngineError as exc:
             shaping_path = ""
             print("refusing rebase — {}".format(exc), file=out)
@@ -2318,8 +2491,8 @@ def _run_rebase(args, out, err):
             for issue in issues:
                 print("  - " + issue, file=out)
             return 1
-        frozen = _freeze_from_shaping(args.worktree, paths, definition_text, err,
-                                      meta=st["meta"])
+        frozen = _freeze_from_shaping(args.worktree, definition_text, err,
+                                      meta=st["meta"], index=index)
         if frozen is None:
             return 1
         definition_text, shaping_hash, _findings, shaping_rel, shaping_uid = frozen
@@ -2343,10 +2516,16 @@ def _run_rebase(args, out, err):
         else:
             meta.pop("shaping", None)
             meta.pop("shaping_id", None)
+        # Rebase establishes a fresh scope baseline from the current tree: after an
+        # owner-approved Definition/scope change, the files already present are
+        # the starting point of the new revision.
+        git_info = _git_state(args.worktree)
+        scope = git_info.get("blobs", {}) if git_info is not None else None
         # Old evidence is RETAINED verbatim but no longer counted: its
         # revision no longer matches the current one.
         body = definition_text + "\n" + _render_state_sections(
-            meta, st["core"], st["open"], st["evidence"], st["current_phase"])
+            meta, st["core"], st["open"], st["evidence"], st["current_phase"],
+            scope=scope)
         _backup(st["path"])
         _atomic_write(st["path"], body, args.worktree)
     print("rebased to r{} — {} evidence record(s) reserved (retained, not "
@@ -2385,14 +2564,14 @@ def _focus_card(st):
     }
 
 
-def _status_payload(worktree, st):
+def _status_payload(worktree, st, index=None, include_todos=True):
     """The ONE status shape — `run status` prints it, `run list` folds it."""
     shaping_rel, shaping_uid, shaping_path = _bound_shaping(
-        worktree, st["definition_text"], st["meta"])
+        worktree, st["definition_text"], st["meta"], index=index)
     if st["active"]:
         _validate_active_hashes(st, shaping_path)
     title_m = re.match(r"^#\s*Run:\s*(.+)$", st["definition_text"], re.M)
-    return {
+    payload = {
         "format": RUN_FORMAT,
         "title": title_m.group(1).strip() if title_m else "",
         "revision": st["revision"],
@@ -2415,15 +2594,20 @@ def _status_payload(worktree, st):
         "focus": _focus_card(st),
         "shaping": ({"path": shaping_rel, "id": shaping_uid,
                      "sha256": st["shaping_hash"]} if shaping_rel else None),
-        "todos": todo_projection(st),
     }
+    if include_todos:
+        payload["todos"] = todo_projection(st)
+    return payload
 
 
 def _run_status(args, out, err):
+    index = shapings_index(args.worktree, validate=False)
     st = load_state(args.worktree, run=getattr(args, "run", None))
     assert st is not None  # require_exists=True rejects the missing run above
-    print(json.dumps(_status_payload(args.worktree, st), ensure_ascii=False),
-          file=out)
+    payload = _status_payload(
+        args.worktree, st, index=index,
+        include_todos=not getattr(args, "no_todos", False))
+    print(json.dumps(payload, ensure_ascii=False), file=out)
     return 0
 
 
@@ -2432,13 +2616,23 @@ def _run_list(args, out, err):
 
     A contract that cannot be read is reported WITH its error, never skipped:
     a silent omission would let the gate believe the work is finished.
+    `--run <slug>` filters to one contract; `--no-todos` drops the projection.
+    ONE git capture and ONE index serve every contract in the listing.
     """
+    want = getattr(args, "run", None)
+    include_todos = not getattr(args, "no_todos", False)
+    git_info = _git_state(args.worktree)
+    reuse_git = git_info if git_info is not None else _NO_GIT
+    index = shapings_index(args.worktree, validate=False)
     rows = []
     for slug, path in run_files(args.worktree):
+        if want and slug != want:
+            continue
         rel = os.path.relpath(path, args.worktree)
         try:
-            st = load_state(args.worktree, path=path)
-            payload = _status_payload(args.worktree, st)
+            st = load_state(args.worktree, path=path, git_info=reuse_git)
+            payload = _status_payload(args.worktree, st, index=index,
+                                      include_todos=include_todos)
         except EngineError as exc:
             rows.append({"slug": slug, "run": rel, "error": str(exc)})
             continue
@@ -2455,7 +2649,6 @@ def _run_slice(args, out, err):
     the global sections and the frozen Basis, so its anchors resolve exactly as
     in the parent and the child never reads the parent's shaping file.
     """
-    paths = _worktree_paths(args.worktree)
     st = load_state(args.worktree, require_active=True,
                     run=getattr(args, "run", None))
     definition = st["definition_text"]
@@ -2510,10 +2703,29 @@ def _run_slice(args, out, err):
     return 0
 
 
-def _note_evidence(st, args):
-    """Run gate command in the worktree; capture REAL exit code, snippet, tail, logs.
+def _resolve_note_timeout(args):
+    """Seconds before a gate is killed: flag → RIEL_NOTE_TIMEOUT per call → 120."""
+    if getattr(args, "timeout", None) is not None:
+        return float(args.timeout)
+    raw = os.environ.get("RIEL_NOTE_TIMEOUT")
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return 120.0
 
-    There is no way to self-supply an exit code: none exists as a flag.
+
+def _format_timeout(seconds):
+    return "{:g}".format(seconds)
+
+
+def _resolve_note_command(st, args):
+    """Validate gate/claim/covering/frozen command; return the command to run.
+
+    Pure validation — the command executes OUTSIDE `.run.lock` in cmd_note.
     """
     definition_claims = {c["id"] for c in st["claims"]}
     gate_by_id = {g["id"]: g for g in st["gates"]}
@@ -2552,24 +2764,56 @@ def _note_evidence(st, args):
         raise EngineError(
             "--gate evidence needs --covering (what scope the command "
             "actually covers)")
+    return command
+
+
+def _kill_process_group(proc):
     try:
-        proc = subprocess.run(
-            command, shell=True, cwd=args.worktree,
-            capture_output=True, timeout=NOTE_TIMEOUT)
-        exit_code = proc.returncode
-        raw = (proc.stdout or b"") + (proc.stderr or b"")
-        raw_text = raw.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired as exc:
-        exit_code = 124  # conventional: the command was killed on timeout
-        raw = (exc.stdout or b"") + (exc.stderr or b"")
-        raw_text = (raw.decode("utf-8", "replace").rstrip()
-                    + "\n[timeout after {}s]".format(NOTE_TIMEOUT)).strip()
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (AttributeError, ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_gate_command(command, worktree, timeout):
+    """Run `command` in its own session; on timeout kill the WHOLE group.
+
+    Returns (exit_code, raw_text); a timeout records the conventional 124 with
+    a trailing `[timeout after Ns]`. Killing the group means no background
+    grandchild survives to write files after the gate was abandoned.
+    """
+    try:
+        proc = subprocess.Popen(
+            command, shell=True, cwd=worktree, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, start_new_session=True)
     except OSError as exc:
         raise EngineError("could not run --command: {}".format(exc))
+    try:
+        raw_text, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, raw_text or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            raw_text, _ = proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            raw_text = ""
+        raw_text = ((raw_text or "").rstrip()
+                    + "\n[timeout after {}s]".format(
+                        _format_timeout(timeout))).strip()
+        return 124, raw_text
+
+
+def _note_evidence(st, args, command, exit_code, raw_text, git_info,
+                   scope_violations):
+    """Build evidence records + runtime info from an already-executed gate.
+
+    There is no way to self-supply an exit code: none exists as a flag.
+    """
     snippet = re.sub(r"\s+", " ", raw_text).strip()[:NOTE_SNIPPET_CHARS]
     tail = raw_text.strip()[-NOTE_FAILURE_TAIL_CHARS:]
     partial = bool(getattr(args, "partial", False))
-    git_info = _git_state(args.worktree)
     tree_sha = git_info["tree_sha"] if git_info is not None else ""
     files_count = len(git_info["files"]) if git_info is not None else None
     diff_stat = ({
@@ -2577,11 +2821,6 @@ def _note_evidence(st, args):
         "files": git_info["files"],
         "test_files": git_info["test_files"],
     } if git_info is not None else None)
-    scope_violations = (
-        _scope_violations(git_info["files"], st.get("allow_paths", []),
-                          st.get("deny_paths", []))
-        if git_info is not None else []
-    )
     next_n = 1 + max((int(e["id"][1:]) for e in st["evidence"]), default=0)
     records = []
     for i, g in enumerate(args.gate):
@@ -2611,7 +2850,6 @@ def _note_evidence(st, args):
         "exit_code": exit_code,
         "passed": (exit_code == 0 and not partial),
         "partial": partial,
-        "raw_out": raw_text,
         "tail": tail,
         "log_path": log_path,
         "diff_stat": diff_stat,
@@ -2621,26 +2859,65 @@ def _note_evidence(st, args):
     return records, runtime_info
 
 
+def _normalize_core(text):
+    """Normalize `name <sep> fact` to `name — fact`; None when no separator.
+
+    Accepted separators: em-dash, en-dash, `--`, ` - `, or `:`. The earliest
+    separator in the string wins, so a colon inside the fact never steals it.
+    """
+    text = re.sub(r"[\r\n]+", " ", text).strip()
+    patterns = (r"\s*[—–]\s*", r"\s*--\s*", r"\s+-\s+", r"\s*:\s*")
+    candidates = []
+    for priority, pat in enumerate(patterns):
+        for m in re.finditer(pat, text):
+            name, fact = text[:m.start()].strip(), text[m.end():].strip()
+            if name and fact:
+                candidates.append((m.start(), priority, name, fact))
+                break
+    if not candidates:
+        return None
+    _pos, _priority, name, fact = min(candidates)
+    return "{} — {}".format(name, fact)
+
+
 def _note_core(st, args):
-    text = re.sub(r"[\r\n]+", " ", args.core).strip()
-    if not re.search(r"\s+(?:—|--|–)\s+", text):
+    text = _normalize_core(args.core)
+    if text is None:
         raise EngineError(
-            "--core must look like 'name — defining fact' (em-dash, --, or –)")
-    text = re.sub(r"\s+(?:—|--|–)\s+", " — ", text, count=1)
+            "--core must look like 'name — defining fact' "
+            "(em-dash, en-dash, --, ' - ' or ':')")
     core = list(st["core"])
     if args.core_slot is not None:
         slot = args.core_slot
-        if slot < 1 or slot > len(core) + 1:
+        existing = {s for s, _e in core}
+        if slot in existing:
+            core = [(s, e) for s, e in core if s != slot]
+            core.append((slot, text))
+        elif len(core) >= CORE_MAX:
+            if slot == len(core) + 1:
+                raise EngineError(
+                    "Core is full ({0}/{0}); replace an existing --core-slot"
+                    .format(CORE_MAX))
             raise EngineError(
-                "--core-slot must be 1..{} (1-based; {} live entr{})".format(
-                    len(core) + 1, len(core),
-                    "y" if len(core) == 1 else "ies"))
-        core = [(s, e) for s, e in core if s != slot]
-        core.append((slot, text))
+                "Core is full ({0}/{0}); --core-slot must be 1..{1} "
+                "(1-based; {0} live entries)".format(CORE_MAX, len(core) + 1))
+        else:
+            if slot < 1 or slot > len(core) + 1:
+                raise EngineError(
+                    "--core-slot must be 1..{} (1-based; {} live entr{})"
+                    .format(len(core) + 1, len(core),
+                            "y" if len(core) == 1 else "ies"))
+            core.append((slot, text))
     else:
+        if len(core) >= CORE_MAX:
+            raise EngineError(
+                "Core is full ({0}/{0}); replace an existing --core-slot"
+                .format(CORE_MAX))
         core.append((len(core) + 1, text))
-    if len(core) > 2:
-        raise EngineError("Core is full (2/2); replace an existing --core-slot")
+    if len(core) > CORE_MAX:
+        raise EngineError(
+            "Core is full ({0}/{0}); replace an existing --core-slot"
+            .format(CORE_MAX))
     return sorted(core)
 
 
@@ -2666,30 +2943,84 @@ def cmd_note(args, out, err):
                           "refuting test)")
     if args.evidence_ref is not None and args.close is None:
         raise EngineError("--evidence needs --close")
+    if args.close is not None and args.evidence_ref is None:
+        raise EngineError(
+            "--close requires --evidence E# (a question closes against "
+            "evidence, never silently)")
+    kinds = []
+    if gate_mode:
+        kinds.append("gate")
+    if args.core is not None:
+        kinds.append("core")
+    if args.open is not None:
+        kinds.append("open")
     if args.close is not None:
-        if args.evidence_ref is None:
-            raise EngineError(
-                "--close requires --evidence E# (a question closes against "
-                "evidence, never silently)")
-        if gate_mode:
-            raise EngineError("one note, one kind: question close OR gate "
-                              "evidence — not a mix")
-    if gate_mode and (args.core is not None or args.open is not None
-                      or args.close is not None):
-        raise EngineError("one note, one kind: gate evidence OR core OR "
-                          "open/close — not a mix")
-    runtime_info = None
+        kinds.append("close")
+    if len(kinds) > 1:
+        raise EngineError(
+            "one note, one kind: cannot mix {} — write one kind per note"
+            .format(" + ".join(kinds)))
+
+    index = shapings_index(args.worktree, validate=False)
+    # 1) Validate the starting state BEFORE running the gate, outside the lock.
+    st0 = load_state(args.worktree, require_active=True,
+                     run=getattr(args, "run", None))
+    _rel0, _sid0, shaping_path0 = _bound_shaping(
+        args.worktree, st0["definition_text"], st0["meta"], index=index)
+    _validate_active_hashes(st0, shaping_path0)
+    start_revision = st0["revision"]
+    start_definition_hash = st0["definition_hash"]
+    start_shaping_hash = st0["shaping_hash"]
+    start_definition_text = st0["definition_text"]
+    command = None
+    execution = None
+    git_info_post = st0["git"]
+    if gate_mode:
+        # 2) Run the gate with NO lock held: a slow gate in one contract never
+        #    blocks notes on another contract of the same worktree.
+        command = _resolve_note_command(st0, args)
+        timeout = _resolve_note_timeout(args)
+        execution = _run_gate_command(command, args.worktree, timeout)
+        git_info_post = _git_state(args.worktree)
+    reuse_git = git_info_post if git_info_post is not None else _NO_GIT
+
     with _Locked(paths["lock"]):
-        st = load_state(args.worktree, require_active=True,
-                        run=getattr(args, "run", None))
-        _rel, _sid, shaping_path = _bound_shaping(
-            args.worktree, st["definition_text"], st["meta"])
-        _validate_active_hashes(st, shaping_path)
+        # 3) Re-read from disk and refuse if the contract moved underneath us.
+        st = load_state(args.worktree, require_active=True, path=st0["path"],
+                        git_info=reuse_git)
+        changed = (
+            st["revision"] != start_revision
+            or st["definition_hash"] != start_definition_hash
+            or st["shaping_hash"] != start_shaping_hash
+            or st["definition_text"] != start_definition_text
+        )
+        if not changed:
+            try:
+                _rel, _sid, shaping_path = _bound_shaping(
+                    args.worktree, st["definition_text"], st["meta"],
+                    index=index)
+                _validate_active_hashes(st, shaping_path)
+            except EngineError:
+                changed = True
+        if changed:
+            raise EngineError(
+                "contract changed while gate was running — re-run the gate",
+                code=2)
         core, open_qs, evidence = st["core"], st["open"], st["evidence"]
+        scope_state = st.get("scope_baseline")
+        created_evidence = []
+        runtime_info = None
         what = ""
         if gate_mode:
-            new, runtime_info = _note_evidence(st, args)
-            what = ", ".join(e["id"] for e in new)
+            exit_code, raw_text = execution
+            scope_violations = _scope_violations_for(
+                scope_state, git_info_post,
+                st["allow_paths"], st["deny_paths"])
+            new, runtime_info = _note_evidence(
+                st, args, command, exit_code, raw_text, git_info_post,
+                scope_violations)
+            created_evidence = [e["id"] for e in new]
+            what = ", ".join(created_evidence)
             evidence = evidence + new
         if args.core is not None:
             core = _note_core(st, args)
@@ -2708,30 +3039,82 @@ def cmd_note(args, out, err):
             if hits[0]["closed_by"]:
                 raise EngineError("{} is already closed by {}".format(
                     target, hits[0]["closed_by"]))
-            ev_ids = {e["id"] for e in st["evidence"]}
-            if "E{}".format(args.evidence_ref) not in ev_ids:
+            ev_id = "E{}".format(args.evidence_ref)
+            all_ev = {e["id"]: e for e in st["evidence"]}
+            if ev_id not in all_ev:
                 raise EngineError(
-                    "--evidence E{} does not exist — ## Evidence has {}".format(
-                        args.evidence_ref,
-                        ", ".join(sorted(ev_ids)) or "no evidence"))
-            open_qs = [dict(q, closed_by="E{}".format(args.evidence_ref))
+                    "--evidence {} does not exist — ## Evidence has {}".format(
+                        ev_id, ", ".join(sorted(all_ev)) or "no evidence"))
+            counted = {e["id"]: e for e in st["counted_evidence"]}
+            if ev_id not in counted:
+                raise EngineError(
+                    "--evidence {} is reserved from an older revision — "
+                    "close needs evidence from revision {}".format(
+                        ev_id, st["revision"]))
+            ev = counted[ev_id]
+            if not evidence_passes(ev):
+                raise EngineError(
+                    "--evidence {} did not pass (exit_code {}, partial {}) — "
+                    "a question closes only against passing evidence".format(
+                        ev_id, ev["exit_code"],
+                        str(bool(ev.get("partial"))).lower()))
+            open_qs = [dict(q, closed_by=ev_id)
                        if q["id"] == target else q for q in open_qs]
             what = "closed {}".format(target)
         meta = dict(st["meta"])
         body = st["definition_text"] + "\n" + _render_state_sections(
-            meta, core, open_qs, evidence, st["current_phase"])
+            meta, core, open_qs, evidence, st["current_phase"],
+            scope=scope_state)
         _backup(st["path"])
         _atomic_write(st["path"], body, args.worktree)
-    st2 = load_state(args.worktree, require_active=True, path=st["path"])
-    print("noted {} — revision {} | phase {} | next: {} | claims {}/{} "
-          "covered | gates passed: {} | done: {}".format(
-              what, st2["revision"], st2["current_phase"] or "-",
-              st2["next"] or "-",
-              sum(1 for c in st2["claims"]
-                  if c["id"] in st2["covered_claims"]),
-              len(st2["claims"]),
-              ", ".join(sorted(st2["passed_gates"])) or "none",
-              str(st2["done"]).lower()), file=out)
+    st2 = load_state(args.worktree, require_active=True, path=st["path"],
+                     git_info=reuse_git)
+    claims_covered = sum(1 for c in st2["claims"]
+                         if c["id"] in st2["covered_claims"])
+    message = (
+        "noted {} — revision {} | phase {} | next: {} | claims {}/{} "
+        "covered | gates passed: {} | done: {}".format(
+            what, st2["revision"], st2["current_phase"] or "-",
+            st2["next"] or "-", claims_covered, len(st2["claims"]),
+            ", ".join(sorted(st2["passed_gates"])) or "none",
+            str(st2["done"]).lower()))
+    if getattr(args, "json", False):
+        claims_map = {c["id"]: ("covered" if c["id"] in st2["covered_claims"]
+                                else "open") for c in st2["claims"]}
+        gates_map = {g["id"]: ("passed" if g["id"] in st2["passed_gates"]
+                               else "pending") for g in st2["gates"]}
+        open_map = {q["id"]: ("closed" if q["closed_by"] else "open")
+                    for q in st2["open"]}
+        test_files = []
+        if gate_mode and runtime_info is not None and runtime_info["diff_stat"]:
+            test_files = list(runtime_info["diff_stat"]["test_files"])
+        payload = {
+            "ok": True,
+            "message": message,
+            "evidence": created_evidence,
+            "revision": st2["revision"],
+            "slug": st2["slug"],
+            "gate_exit_code": (runtime_info["exit_code"]
+                               if gate_mode and runtime_info else None),
+            "gate_passed": (runtime_info["passed"]
+                            if gate_mode and runtime_info else None),
+            "claims": claims_map,
+            "gates": gates_map,
+            "claims_covered": claims_covered,
+            "claims_total": len(st2["claims"]),
+            "done": st2["done"],
+            "current_phase": st2["current_phase"],
+            "next": st2["next"],
+            "dirty_since_evidence": st2.get("dirty_since_evidence", False),
+            "scope_violations": st2.get("scope_violations", []),
+            "stuck_gates": st2.get("stuck_gates", {}),
+            "open": open_map,
+            "test_files": test_files,
+            "todos": todo_projection(st2),
+        }
+        print(json.dumps(payload, ensure_ascii=False), file=out)
+        return 0
+    print(message, file=out)
     if gate_mode and runtime_info is not None:
         print("gate_exit_code: {} | gate_passed: {}".format(
             runtime_info["exit_code"],
@@ -2899,6 +3282,11 @@ def parse_project(text, worktree):
         issues.append("title must be `# Project: <name>`")
     if not _first_line(_section(text, "Objective")):
         issues.append("## Objective is empty")
+    left = sorted(set(re.findall(r"\{\{([^}]+)\}\}", _strip_comments(text))))
+    if left:
+        issues.append(
+            "unfilled placeholder(s) in the project: {} — author them before "
+            "validating".format(", ".join("{{" + name + "}}" for name in left)))
     nodes, edges, _register = graph_any(
         text, strict_section=True, phase_pattern=PROJECT_NODE_PATTERN)
     if not nodes:
@@ -2981,11 +3369,12 @@ def project_derive(worktree, text):
     # a node by its BOUND shaping, not by filename: the author names the run.
     # A done contract is the node's proof; otherwise the active one shows.
     by_shaping = {}
+    bound_index = shapings_index(worktree, validate=False)
     for _slug, path in run_files(worktree):
         try:
             st = load_state(worktree, path=path)
             rel, uid, _p = _bound_shaping(
-                worktree, st["definition_text"], st["meta"])
+                worktree, st["definition_text"], st["meta"], index=bound_index)
         except EngineError:
             continue
         for key in (rel, uid):
@@ -3299,7 +3688,7 @@ def _template_dirs(worktree):
     ]
 
 
-_PARAM_RE = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}")
+_PLACEHOLDER_RE = re.compile(r"\{\{([^{}]+)\}\}")
 
 
 def _render_template(name, params, extra_dirs, strict, worktree):
@@ -3323,15 +3712,18 @@ def _render_template(name, params, extra_dirs, strict, worktree):
         mapping[key] = value
 
     def repl(match):
-        key = match.group(1)
+        key = match.group(1).strip()
         if key in mapping:
             return mapping[key]
         if strict:
             raise EngineError("missing --param {}=".format(key))
         return match.group(0)
 
-    result = _PARAM_RE.sub(repl, text)
-    return result, _PARAM_RE.findall(result)
+    result = _PLACEHOLDER_RE.sub(repl, text)
+    # ANY unfilled {{...}} marker is pending — the same set `validate` refuses,
+    # not only identifier-shaped placeholders. Comments are not data.
+    leftover = _PLACEHOLDER_RE.findall(_strip_comments(result))
+    return result, leftover
 
 
 # --------------------------------------------------------------- main ----
@@ -3398,8 +3790,6 @@ def build_parser(out=None, err=None):
     rn = rsub.add_parser(
         "new", help="render the run template (stdout; an editor is the "
                     "writing path)")
-    rn.add_argument("--template", default="run", choices=("run",),
-                    help="the only contract template (run)")
     rn.add_argument("--param", action="append", default=[])
     rn.add_argument("--template-dir", action="append", default=None)
     rn.add_argument("--strict", action="store_true")
@@ -3418,9 +3808,15 @@ def build_parser(out=None, err=None):
     rb.add_argument("--run", default=None, help="contract slug in .riel/runs/")
     rb.set_defaults(fn=cmd_run, cmd2="rebase")
     rl = rsub.add_parser("list", help="every contract in .riel/runs/ (JSON)")
+    rl.add_argument("--run", default=None,
+                    help="filter to one contract slug in .riel/runs/")
+    rl.add_argument("--no-todos", action="store_true",
+                    help="omit the derived todos projection")
     rl.set_defaults(fn=cmd_run, cmd2="list")
     rs = rsub.add_parser("status", help="concise JSON state + derivation")
     rs.add_argument("--run", default=None, help="contract slug in .riel/runs/")
+    rs.add_argument("--no-todos", action="store_true",
+                    help="omit the derived todos projection")
     rs.set_defaults(fn=cmd_run, cmd2="status")
     rsl = rsub.add_parser("slice", help="emit a self-validating phase packet")
     rsl.add_argument("phase", help="phase node id (e.g. F1)")
@@ -3459,6 +3855,8 @@ def build_parser(out=None, err=None):
         if param["name"] == "evidence":
             kwargs["dest"] = "evidence_ref"
         n.add_argument(param["flag"], **kwargs)
+    n.add_argument("--json", action="store_true", default=False,
+                   help="print ONE JSON object with the note result")
     n.set_defaults(fn=cmd_note)
 
     t = sub.add_parser("todo", help="the session-todo mirror (JSON)")

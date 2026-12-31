@@ -138,9 +138,10 @@ class AssessTest(GateTestCase):
     def test_reports_whether_the_run_is_active(self):
         run = Path(self.tmp) / ".riel" / "runs" / "engine.md"
         run.parent.mkdir(parents=True)
-        draft = {"active": False, "goal": "g", "next": "", "phase": "",
-                 "claims": [], "gates": [], "evidence": [], "open": []}
-        run.write_text("# Run\n\n```riel-state\n{}\n```\n".format(json.dumps(draft)),
+        draft = {"format": "riel-run/v1", "status": "draft", "slug": "engine",
+                 "goal": "g", "next": None, "current_phase": None,
+                 "claims": {}, "gates": {}, "open": {}, "done": False}
+        run.write_text("# Run\n\n```riel-state\n{0}\n```\n".format(json.dumps(draft)),
                        encoding="utf-8")
         facts = self.hooks.assess(self.tmp)
         self.assertTrue(facts["present"])
@@ -189,7 +190,9 @@ class AssessTest(GateTestCase):
         run.write_text("# Run\n\n```riel-state\n{not json\n```\n", encoding="utf-8")
         facts = self.hooks.assess(self.tmp)
         self.assertTrue(facts["present"])
-        self.assertTrue(facts["error"], "a corrupt state surfaces as an error, never a crash")
+        self.assertEqual(facts["broken_slugs"], ["engine"],
+                         "a corrupt contract is isolated in broken_slugs")
+        self.assertIsNone(facts["error"], "facts['error'] is only for a global failure")
         self.assertIsNone(self.hooks.nudge_message(self.tmp, facts))
 
     def test_a_stale_contract_surfaces_as_stale_slug_not_fatal_error(self):
@@ -242,18 +245,19 @@ class NudgeMessageTest(GateTestCase):
         self.assertIsNone(self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp)))
 
     def test_an_inactive_run_is_not_the_gates_business(self):
-        """The gate is opt-in per ACTIVATED run: a draft is never nudged."""
+        """The gate is opt-in per ACTIVATED run: a draft is never nudged and
+        contributes no pending counts."""
         run = Path(self.tmp) / ".riel" / "runs" / "engine.md"
         run.parent.mkdir(parents=True)
-        draft = {"active": False, "goal": "g", "next": "", "phase": "",
-                 "claims": [{"id": "P1", "text": "", "done": False}],
-                 "gates": [{"id": "G1", "command": "", "covering": "",
-                            "exit_code": None, "done": False}],
-                 "evidence": [], "open": []}
-        run.write_text("# Run\n\n```riel-state\n{}\n```\n".format(json.dumps(draft)),
+        draft = {"format": "riel-run/v1", "status": "draft", "slug": "engine",
+                 "goal": "g", "next": None, "current_phase": None,
+                 "claims": {"P1": "open"}, "gates": {"G1": "pending"},
+                 "open": {}, "done": False}
+        run.write_text("# Run\n\n```riel-state\n{0}\n```\n".format(json.dumps(draft)),
                        encoding="utf-8")
         facts = self.hooks.assess(self.tmp)
-        self.assertTrue(facts["pending_claims"])
+        self.assertFalse(facts["active"])
+        self.assertEqual((facts["pending_claims"], facts["pending_gates"]), (0, 0))
         self.assertIsNone(self.hooks.nudge_message(self.tmp, facts))
 
     def test_message_names_the_worktree(self):

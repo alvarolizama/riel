@@ -45,16 +45,16 @@ from hermes_plugin.riel import _load, schemas, tools  # noqa: E402
 
 stub.install(tools)
 PARAMS = tools._params()
+PARAMS_LIST = _load.note_params(PARAMS)
 
 # The declaration is a contract, not a working variable: frozen here so a test
 # cannot quietly widen what the wrapper accepts.
 PARAMS_FROZEN = MappingProxyType(
-    {p["name"]: MappingProxyType(p) for p in PARAMS.NOTE_PARAMS})
+    {p["name"]: MappingProxyType(p) for p in PARAMS_LIST})
 
 
 def caller_names():
-    return {_load.note_caller_name(p) for p in PARAMS.NOTE_PARAMS
-            if p["name"] not in _load.NOTE_FORBIDDEN}
+    return {_load.note_caller_name(p) for p in PARAMS_LIST}
 
 
 class ParamsAreOneSourceTest(unittest.TestCase):
@@ -70,14 +70,14 @@ class ParamsAreOneSourceTest(unittest.TestCase):
         for name, prop in schemas.RIEL_NOTE["parameters"]["properties"].items():
             if name == "worktree":
                 continue
-            matches = [p for p in PARAMS.NOTE_PARAMS
+            matches = [p for p in PARAMS_LIST
                        if _load.note_caller_name(p) == name]
             self.assertTrue(matches, f"{name} exists in the schema but not in the declaration")
             self.assertEqual(prop["description"], matches[0]["help"],
                              f"{name}: the schema re-typed the help text")
 
     def test_every_declared_parameter_reaches_the_handler(self):
-        for param in PARAMS.NOTE_PARAMS:
+        for param in PARAMS_LIST:
             caller = _load.note_caller_name(param)
             if param["kind"] == "bool":
                 self.assertEqual(tools._note_argv({caller: True}), [param["flag"]],
@@ -111,11 +111,17 @@ class ParamsAreOneSourceTest(unittest.TestCase):
         self.assertNotIn("exit_code", caller_names(),
                          "exit_code is not a declaration entry in 2.0")
 
+    def test_timeout_is_an_int_parameter(self):
+        self.assertIn("timeout", caller_names())
+        self.assertEqual(tools._note_argv({"timeout": 30}), ["--timeout", "30"])
+        with self.assertRaises(ValueError):
+            tools._note_argv({"timeout": True})
+
     def test_the_schema_type_follows_the_declaration(self):
         props = schemas.RIEL_NOTE["parameters"]["properties"]
-        for param in PARAMS.NOTE_PARAMS:
+        for param in PARAMS_LIST:
             caller = _load.note_caller_name(param)
-            if caller == "worktree" or param["name"] in _load.NOTE_FORBIDDEN:
+            if caller == "worktree":
                 continue
             if caller != param["name"]:
                 self.assertEqual(props[caller]["type"], "array", caller)

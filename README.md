@@ -5,7 +5,7 @@
 ### The rail a coding agent runs on. Steering, not horsepower.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-5.0.0-FF6B00.svg)](./hermes_plugin/riel/plugin.yaml)
+[![Version](https://img.shields.io/badge/version-5.1.0-FF6B00.svg)](./hermes_plugin/riel/plugin.yaml)
 [![Python](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)](https://www.python.org)
 [![Hermes](https://img.shields.io/badge/Hermes-plugin-5B8DEF)](https://www.nousresearch.com)
 
@@ -75,10 +75,14 @@ Keeping them apart lets a shaping evolve without silently rewriting what was pro
 
 `.riel/runs/<slug>.md` · format `riel-run/v1`
 
-A run executes **exactly one shaping** and delivers one PR. It is authored in
+A run executes **exactly one shaping** (with one engine exception: a run with no
+`### Shaping` may activate only when no claim anchors `shaping:F#`) and delivers one
+PR. It is authored in
 `.riel/runs/` and **executed in place** — no live copy, no archive move. Several
-contracts may be active at once in one worktree, so parallel tracks need no
-separate worktrees. The file holds three parts with different owners:
+contracts may be active at once in one worktree; for real parallel tracks prefer
+separate `git worktree`s (one `.riel/` and isolated build tree per track), since
+contracts in one worktree share compilation, git status, scope baselines and the
+state lock. The file holds three parts with different owners:
 
 - **Definition** — authored by you, frozen and hashed at activation.
 - **State** — written only by the engine.
@@ -165,13 +169,15 @@ riel_project(verb="status")     # names the next shaping to run
 ### Write and activate the contract
 
 ```python
-riel_run(verb="new", template="run")
+riel_run(verb="new")
 # save at .riel/runs/<slug>.md, fill it, declare its shaping under ### Shaping
 riel_run(verb="validate")
 riel_run(verb="activate")
 ```
 
-Activation validates the Definition and the bound shaping, resolves every `shaping:F#`
+`run new` renders the run template (no template-name option; `params` fills
+placeholder values). Activation validates the Definition and the bound shaping
+(including its `— source:` references), resolves every `shaping:F#`
 anchor, copies the cited findings into a frozen `### Basis`, and records the shaping's
 path, uid and sha256. After this the contract is self-contained.
 
@@ -191,7 +197,11 @@ engine **runs** that frozen command automatically in the worktree and refuses
 substituting a different command (edit Definition and `rebase` to change it).
 Gates without a frozen command require `command=…`. You never pass an exit code
 — the schema does not accept one. Pass `partial=True` to log intermediate
-evidence without passing the gate or covering claims.
+evidence without passing the gate or covering claims, and `timeout=<seconds>` to
+bound the command (default 120 s, or the live `gate_timeout` setting; a timeout
+kills the process group and records `gate_exit_code` 124). In the response,
+`exit_code: 0` only says the note was written; for a gate note `passed` mirrors
+`gate_passed` and `gate_exit_code` is the real command exit.
 
 ### Read the result
 
@@ -293,7 +303,8 @@ from chat history. A new session starts oriented instead of guessing.
 > Start the verbs track too, in parallel.
 
 The agent authors `.riel/runs/verbs.md` and activates it. Now two contracts are active
-in the same worktree, no second worktree needed.
+in the same worktree (supported; for heavy parallel work, separate `git worktree`s give
+real build/state isolation).
 
 > How's the verbs track?
 
@@ -335,12 +346,20 @@ The prose ships with the plugin, so the agent reads the rules it is being held t
 | `riel_project` | `new` · `validate` · `status` | Order several shapings and derive their progress |
 | `riel_shape` | `new` · `validate` | Render and validate one question's evidence |
 | `riel_run` | `new` · `validate` · `activate` · `rebase` · `status` · `list` · `slice` | The contract's whole lifecycle |
-| `riel_note` | `run`, `gates[]`, `claims[]`, `command`, `covering`, `partial`, `core[]`, `core_slot`, `open[]`, `settled_by[]`, `close`, `evidence` | The only writer of State. Runs gates (auto-running frozen gate commands), records evidence. `run` picks the contract when several are active |
+| `riel_note` | `run`, `gates[]`, `claims[]`, `command`, `covering`, `partial`, `timeout`, `core`, `core_slot`, `open`, `settled_by`, `close`, `evidence` | Runs gates (auto-running frozen gate commands), records evidence and manages Core/Open. `run` picks the contract when several are active. `core`, `open` and `settled_by` are one string each, not arrays; `core_slot` is 1-based |
 | `riel_clean` | `archive` | Wipe `.riel/`. With `archive=true`, keep a sha256-verified copy inside it first |
-| `riel_check` | `file`, `mermaid` | Check any Markdown for dense-register markers and graph validity |
+| `riel_check` | `file`, `mermaid` | Check any Markdown for dense-register markers and graph digest; not gate evidence |
 
-Guides ship with the package: `run`, `shaping`, `project`, `delegate`, `tools`. The
-repository's `specs/` documents the formats in full.
+All schemas set `additionalProperties: false` and handlers reject unknown
+parameters with the accepted list. `riel_run(status|list)` never returns
+`todos` (the tool passes `--no-todos`); `run list` accepts `run` as an optional
+filter. `riel_guide` returns its text once in `stdout` (no duplicate `content`
+field); a topic yields the section outline, `section` one heading, `full=true`
+the body.
+
+Guides ship with the package: `run`, `shaping`, `project`, `delegate`, `tools` —
+that is the operational reference the agent reads through `riel_guide`. The
+repository's `specs/` holds the design specifications behind those rules.
 
 ## The formats, and why each part exists
 
@@ -462,6 +481,7 @@ The engine reads one contract file.
 ## Core
 ## Open
 ## Evidence
+## Scope             ← runtime baseline (git worktrees only)
 ```
 
 | Part | Why it exists |
@@ -479,7 +499,8 @@ The engine reads one contract file.
 | `Execution state` | `current_phase`, derived — never asserted |
 | `Core` | At most two load-bearing working facts, 1-based slots. A small working memory, not a dump |
 | `Open` | `Q#` with the test that settles them; each closes against a real `E#` |
-| `Evidence` | Append-only `E#` rows: gate, claims, revision, command (base64), **real exit code**, covering scope, optional `partial:true`, git `tree` + `files` |
+| `Evidence` | Append-only `E#` rows: gate, claims, revision, command (base64), **real exit code**, covering scope, optional `partial:true`, git `tree` + `files` (`tree` is a content hash, no `HEAD`) |
+| `Scope` | Runtime section the engine writes at `activate` (refreshed by `rebase`, preserved by `note`): `baseline_b64`, the compressed `{path: blob_sha1}` snapshot the run's content diff is measured against. Outside the hashed Definition; never edit or delete it |
 
 **Why phases are sections.** `## Phases` holds the general DAG in its preamble, then one
 `### F#: <title>` per phase carrying its own steps and its own `#### Claims`,
@@ -523,61 +544,83 @@ declaration, not by filename — you name the contract freely.
 
 ## How verification actually works
 
-- **Evidence counts only at the current revision.** A rebase bumps the revision; older
-  evidence is retained verbatim for audit but no longer counts.
+- **Evidence counts only at the current revision.** A rebase bumps the revision,
+  refreshes the Scope baseline and REOPENS ALL gates and claims: older evidence is
+  retained verbatim for audit but no longer counts, so every gate must be re-run.
 - **Frozen gate commands.** Gates declared with `— cmd: <command>` (or backticks) run
   automatically in `riel_note` and refuse substituting a different command; unfrozen
-  gates emit a validation warning and still require `command`.
+  gates emit a validation warning and still require `command`. The gate command runs
+  outside `.run.lock`; `note` refuses with "contract changed while gate was running"
+  if the contract moved during the run.
 - **A gate passes** iff its command exited 0 and `partial` is not set — purely
   objective verification (there is no `confidence` parameter on `riel_note`).
-  `partial=true` logs intermediate evidence without passing the gate or covering claims.
+  `partial=true` logs intermediate evidence without passing the gate or covering
+  claims and does not count in failure streaks. Timeout defaults to 120 s (`timeout`
+  parameter → live `gate_timeout` setting → `RIEL_NOTE_TIMEOUT` → 120); a timeout
+  kills the process group and records exit 124.
 - **Transparent failure output, logs, and Stuck Breaker.** `riel_note` reports
   `gate_exit_code`, `gate_passed`, `diff_stat` (warning if test files changed), Focus
   Card lines, and up to 3,000 chars of newline-preserved failure tail; full large or
-  failing outputs land in `.riel/logs/<E#>.log`. At 3+ consecutive failures on the same
-  gate, `stuck_gates` populates and `STUCK WARNING` urges reassessment or `ASK`.
-- **Git `tree_sha`, `dirty_since_evidence`, and `allow`/`deny` scope rules.** In a git
-  worktree, `E#` pins `tree:<12hex>` and `files:<N>`; editing files outside `.riel/`
-  after the last passing evidence sets `dirty_since_evidence: true` and blocks `done`
-  until re-verified. Violations of `allow:` / `deny:` globs (`*`, `?`, `**`) populate
-  `scope_violations`, print `SCOPE VIOLATION`, and block `done`.
+  failing outputs land in `.riel/logs/<E#>.log`. At 3+ consecutive COMPLETE failures on
+  the same gate, `stuck_gates` populates and `STUCK WARNING` urges reassessment or `ASK`.
+- **Content `tree_sha`, `dirty_since_evidence`, and baseline scope rules.** In a git
+  worktree, `E#` pins `tree:<12hex>` (a pure content hash of tracked + untracked
+  non-ignored files outside `.riel/` and `.git/` — no `HEAD`) and `files:<N>`.
+  Committing the content that passed a gate does NOT set `dirty_since_evidence`;
+  changing content on disk after the last passing evidence does, and blocks `done`
+  until re-verified. `scope_violations` is `delta(baseline, current)` filtered by
+  `allow:` / `deny:` globs (`*`, `?`, `**`): files already dirty before `activate`
+  that nobody touched are clean, committing an out-of-scope file does not launder it,
+  reverting it to baseline content (or deleting a new untracked violator) clears it,
+  and `rebase` sets a fresh baseline while reopening all gates and claims.
 - **Real DAG phase derivation.** `ready_phases` and phase completion follow real DAG
   predecessors (parallel phases become ready together; linear authored order when no
-  preamble edges exist).
+  preamble edges exist). `run validate` validates the linked shaping and its
+  sources too (since 5.1).
 - **A claim closes** only against passing evidence that names it, at the current revision.
-- **`done`** is true when every claim is covered by passing evidence, every gate has
-  passed, `scope_violations` is empty, and `dirty_since_evidence` is false. Open
-  questions do not block `done`; an empty Open section is fine by design.
+- **`done`** is true when the run has claims, every claim is covered by passing
+  evidence, every gate has passed, `scope_violations` is empty, and
+  `dirty_since_evidence` is false. Open questions do not block `done`; an empty Open
+  section is fine by design.
 - **A failed command never covers its claim.** The exit code is captured, not supplied.
 
 ## Around the contract
 
 **The gate hook.** `pre_verify` fires after a turn that edited code in a worktree with an
-active contract. It aggregates across ALL of them: while any track is `stale`, has
-`dirty_since_evidence`, has `scope_violations`, or owes claims or gates, it keeps the
-agent going and prints the pending gates/claims plus `DO NOT` (and `STUCK WARNING` when
-stuck). A worktree with no contract, or a draft, is never gated.
+active, non-done contract. It reads `run list --no-todos` once and aggregates across
+active contracts: while any track is `stale`, has `dirty_since_evidence`, has
+`scope_violations`, or owes claims or gates, it keeps the agent going and prints the
+pending gates/claims plus `DO NOT` (and `STUCK WARNING` when stuck). Drafts and done
+runs never count. An active run with an open `Q#` is waiting for the owner and is not
+nudged; a broken contract is isolated so it does not silence the others. Edits under
+`.riel/` are ignored, and the nudge is non-destructive (attribute scope changes before
+reverting anyone's work; `rebase` reopens all gates and claims).
 
 **The session checklist.** Riel owns its rows in the session todo list: the goal, phases
 as checks, steps as subchecks, gates as checks. Only passing evidence completes them.
 With several active contracts the checklist holds them all, each namespaced by slug
 (`riel-<slug>-goal`, `riel-<slug>-gate-G1`) and labelled `GOAL [<slug>]: …`, so two tracks
 never collide. A contract that cannot be read is reported, not dropped. Your own todos
-are untouched.
+are untouched. Synchronization happens only after mutating verbs (`note`, `activate`,
+`rebase`, `clean`), respects `sync_todos`, and never writes warnings to `stderr`.
 
-**The prompt section.** A small `riel` section (`section.py`) points at the prose,
-lists every active contract with its cursor and pending counts, and surfaces `DO NOT`,
-`Core`, and stale, dirty, or scope alerts so a new session starts oriented instead of
-guessing.
+**The prompt section.** A small `riel` section (`section.py`) points at the prose: a
+fixed HEAD, the live topic list, and the tool door line (noting the tools are deferred
+and reached with `tool_search "riel"`), plus the optional `harness_note`. Hermes freezes
+prompt sections once per session, so the block is 100% static and carries no worktree
+state — read that with `riel_run(verb="status")`.
 
-**The desktop chip and `/riel`.** Three switches — `gate`, `tools`, `context` — plus an
-operator note. A switch written now applies to the **next** session: the prompt and tool
-list are frozen when a session starts.
+**The desktop chip and `/riel`.** Three group switches — `gate`, `tools`, `context` —
+plus `gate_attempts`, `gate_timeout`, `sync_todos` and an operator note. Prompt/tool
+switches apply to the **next** session; gate settings (`/riel on|off gate`,
+`/riel timeout N`, `/riel sync on|off`) are read live on the next turn/call.
 
 | Setting | Default | Effect |
 |---|---|---|
-| `gate` | `true` | Enforce the `pre_verify` gate on the active run |
+| `gate` | `true` | Enforce the `pre_verify` gate on active runs (read live per turn) |
 | `gate_attempts` | `1` | Nudges per turn (0–10) |
+| `gate_timeout` | `120` | Default gate timeout in seconds (read live; overridable per note) |
+| `sync_todos` | `true` | Sync the session checklist after mutating verbs |
 | `context` | `true` | Publish the `riel` prompt section |
 | `tools` | `true` | Expose the `riel_*` tools |
 | `harness_note` | `""` | Your own line appended to the section |
@@ -603,18 +646,22 @@ are how a format quietly stops meaning anything.
 
 **Drift is detectable, not assumed.** `definition_sha256` covers the authored half
 including the frozen Basis; `shaping_sha256` pins the bound research. Editing either
-makes the run stale (exit 3) until an explicit `rebase`. Editing a *sibling* shaping
-never does — it is another track's evidence. `shape validate` and `run activate`
-also verify repository `— source:` file/line/symbol citations against the worktree, and
-clause separators accept ` — `, ` -- `, and ` – ` (normalized to ` — ` on write).
+makes the run stale (exit 3) until an explicit `rebase` — which REOPENS ALL gates and
+claims. Editing a *sibling* shaping never makes this run stale. `shape validate`,
+`run validate` (since 5.1), `run activate`, `run rebase` and `project validate/status`
+verify `— source:` file/line/symbol citations against the worktree (`repo@<rev>` and its
+alias `repository@`; a concrete rev is read with `git show`, `HEAD` or none from the
+worktree; an out-of-range symbol is a WARN, exit 0). Clause separators accept ` — `,
+` -- `, and ` – ` (normalized to ` — ` on write).
 
 **Destructive operations are opt-in and verified.** `riel_clean` wipes everything in
 `.riel/` and keeps only the lock and `archive/`. With `archive=true` it copies the tree
 into `.riel/archive/<ts>/` and verifies every sha256 **before** removing anything.
 Without it there is no way back.
 
-**The engine owns the record.** Comments and prose cannot create checkpoints. State
-below `## Metadata` is written only by `riel_note`, and evidence is append-only.
+**The engine owns the record.** Comments and prose cannot create checkpoints. State,
+Evidence and the runtime `## Scope` baseline below `## Metadata` are written only by the
+engine (`activate`, `rebase`, `note`); evidence is append-only.
 
 ## Development
 
@@ -626,8 +673,17 @@ make digest      # the same graph checks without mmdc
 ```
 
 The product lives in `hermes_plugin/riel/`. There is no build step: edit the package in
-place and verify it here. `specs/` holds the format specifications; `tests/` runs the
-real CLI in fresh tempdirs so exit codes are the actual process exit codes.
+place and verify it here. `specs/` holds the design specifications and `tests/` runs the
+real CLI in fresh tempdirs so exit codes are the actual process exit codes; the
+operational prose the agent reads at run time is `guide/`, served through `riel_guide`.
+
+## How the worktree resolves
+
+With no explicit `worktree`, a tool call resolves in order: the session's recorded
+terminal cwd (looked up by `task_id`, then `session_id`, then `session_key`) →
+`TERMINAL_CWD` → `os.getcwd()`. It never returns an empty string, but the fallback can
+be an unrelated directory — pass an absolute `worktree` for a specific checkout and
+always before `riel_clean`.
 
 ```
 hermes_plugin/riel/

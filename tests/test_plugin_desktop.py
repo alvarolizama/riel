@@ -480,7 +480,10 @@ class ReadRunTest(unittest.TestCase):
         status = report["status"]
         self.assertIsInstance(status, dict, "the engine status is ONE JSON object")
         self.assertEqual(status["goal"], "ship the chip")
-        self.assertTrue(status["gates"][0]["done"])
+        self.assertEqual(status["status"], "active")
+        self.assertEqual(status["gates"]["G1"], "passed")
+        self.assertEqual(status["claims"]["P1"], "covered")
+        self.assertEqual(status["evidence"]["total"], 1)
         self.assertIsInstance(report["updated"], int)
         self.assertGreaterEqual(report["stale_secs"], 0)
 

@@ -10,11 +10,12 @@
      shaping across renames: a run binds it by id, path and sha256. -->
 
 ## Answer
-{{answer}} — because {{why}} — supported by {{F#}}
+{{answer}} — because {{why}} — supported by {{support_finding}}
 <!-- ONE line, no '?': the resolution of the Question. Cite a finding
-     (`— supported by F1`) or the owner (`— decided by: owner`); an answer
-     without either is an opinion. This line feeds the Contract's ### Why.
-     It is NOT the deliverable: what must be built goes in What we want. -->
+     (`— supported by F1`; support_finding = its F# id) or the owner
+     (`— decided by: owner`); an answer without either is an opinion. This line
+     feeds the Contract's ### Why. It is NOT the deliverable: what must be
+     built goes in What we want. -->
 
 ## Findings
 <!-- What was actually learned, and how we know it. One dossier per finding:
@@ -25,7 +26,10 @@
 
 ### F1: {{finding}}
 {{evidence}}
-— source: {{repo@commit:path:lines#symbol | path:line | URL + date | command}}, confidence {{high|med|low}}
+<!-- source_ref is `repo@commit:path:lines#symbol` (or repository@), a plain
+     `path:line`, `URL + date`, or a `command:`/`benchmark:` note.
+     confidence is high, med or low. -->
+— source: {{source_ref}}, confidence {{confidence}}
 
 #### Diagram
 <!-- OPTIONAL — delete it when the prose already carries the point. This
@@ -50,8 +54,8 @@
      Not the answer again — the answer is above. We need seeds the Objective,
      Claim seeds become the pre-registered P# (each supported by a finding),
      and Scope becomes Constraints and DO NOT. -->
-- We need {{what done produces}}
-- Claim seeds: {{what will be true}} — supported by {{F#}}
+- We need {{what_done_produces}}
+- Claim seeds: {{what_will_be_true}} — supported by {{claim_support}}
 - Scope: in {{in}} · out {{out}}
 
 ## Open
@@ -59,4 +63,4 @@
      CHEAPEST test that would settle it, on the SAME line. These transfer to
      the Contract's ## Open at the handoff. If nothing is open, say so here
      instead of deleting the section. -->
-- Q1: {{open_question}} — settled by: {{cheapest refuting test}}
+- Q1: {{open_question}} — settled by: {{settling_test}}

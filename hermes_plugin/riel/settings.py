@@ -1,9 +1,10 @@
 """Per-call reads and writes of this plugin's own settings — the live half of the group switches.
 
 `plugins.entries.riel.settings.<key>` is the single home of the three group
-switches (`gate`, `tools`, `context`) and of the operator's `harness_note`.
-Both halves of the plugin read it, and both must read it **per call**: the
-gate runs on every turn's hot path, the prompt section renders once per
+switches (`gate`, `tools`, `context`), the operator's `harness_note`, the
+gate's `gate_timeout` (seconds; default 120) and `sync_todos` (bool; default
+true). Both halves of the plugin read it, and both must read it **per call**:
+the gate runs on every turn's hot path, the prompt section renders once per
 session, and the desktop chip can flip a value while the process is alive.
 
 Rules that make a switch honest:
@@ -31,12 +32,18 @@ PLUGIN_ID = "riel"
 GROUP_KEYS = ("gate", "tools", "context")
 NOTE_KEY = "harness_note"
 ATTEMPTS_KEY = "gate_attempts"
+TIMEOUT_KEY = "gate_timeout"
+SYNC_TODOS_KEY = "sync_todos"
+TIMEOUT_DEFAULT = 120
 # The section caps the note; keep the write-side cap identical so a value the
 # operator sets here is the value the prompt renders.
 NOTE_MAX_CHARS = 400
 # Hermes caps pre_verify continues at agent.max_verify_nudges (3); a bigger
 # number here only fights that cap, so the surface refuses it.
 ATTEMPTS_MAX = 10
+# A gate timeout is a bounded patience, never an unbounded hang.
+TIMEOUT_MIN = 1
+TIMEOUT_MAX = 3600
 
 
 def _settings_readonly() -> Mapping[str, Any]:
@@ -95,10 +102,13 @@ def write(key: str, value: Any) -> Any:
 
 
 def state() -> Dict[str, Any]:
-    """The whole switch surface: `{group: bool, ...}` plus note and attempts."""
+    """The whole switch surface: `{group: bool, ...}` plus note, attempts,
+    gate_timeout and sync_todos."""
     snapshot: Dict[str, Any] = read_groups()
     snapshot[NOTE_KEY] = read_note()
     snapshot[ATTEMPTS_KEY] = read(ATTEMPTS_KEY, 1)
+    snapshot[TIMEOUT_KEY] = read(TIMEOUT_KEY, TIMEOUT_DEFAULT)
+    snapshot[SYNC_TODOS_KEY] = read_bool(SYNC_TODOS_KEY, True)
     return snapshot
 
 
@@ -130,10 +140,19 @@ def validate(values: Dict[str, Any]) -> Dict[str, Any]:
                 raise Rejected(f"{ATTEMPTS_KEY} must be an integer, got {type(value).__name__}")
             if not 0 <= value <= ATTEMPTS_MAX:
                 raise Rejected(f"{ATTEMPTS_KEY} must be between 0 and {ATTEMPTS_MAX}, got {value}")
+        elif key == TIMEOUT_KEY:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise Rejected(f"{TIMEOUT_KEY} must be an integer, got {type(value).__name__}")
+            if not TIMEOUT_MIN <= value <= TIMEOUT_MAX:
+                raise Rejected(
+                    f"{TIMEOUT_KEY} must be between {TIMEOUT_MIN} and {TIMEOUT_MAX}, got {value}")
+        elif key == SYNC_TODOS_KEY:
+            if not isinstance(value, bool):
+                raise Rejected(f"{SYNC_TODOS_KEY} must be a boolean, got {type(value).__name__}")
         else:
             raise Rejected(
                 f"unknown setting '{key}' — known: "
-                f"{', '.join((*GROUP_KEYS, NOTE_KEY, ATTEMPTS_KEY))}"
+                f"{', '.join((*GROUP_KEYS, NOTE_KEY, ATTEMPTS_KEY, TIMEOUT_KEY, SYNC_TODOS_KEY))}"
             )
         checked[key] = value
     return checked

@@ -28,10 +28,12 @@ except ImportError:  # … and a by-path load when it did not (repo suite, dashb
 
 USAGE = (
     "/riel — Riel's switches. Usage: /riel status | /riel on <group> | /riel off <group> "
+    "| /riel timeout <seconds> | /riel sync <on|off> "
     "| /riel note <text to append to the prompt section> | /riel note - (clear it). "
     "Groups: gate, tools, context."
 )
 NEXT_SESSION = "Applies to the NEXT session (this one keeps the prompt and tools it started with)."
+NEXT_GATE = "Applies from the NEXT turn (gate settings are read live each turn)."
 
 
 def _render(snapshot: dict) -> str:
@@ -39,6 +41,10 @@ def _render(snapshot: dict) -> str:
     for key in ("gate", "tools", "context"):
         mark = "on " if snapshot.get(key, True) else "off"
         lines.append(f"  {key:8s} {mark}")
+    timeout = snapshot.get("gate_timeout", 120)
+    lines.append(f"  {'timeout':8s} {timeout}s")
+    sync = "on" if snapshot.get("sync_todos", True) else "off"
+    lines.append(f"  {'sync':8s} {sync}")
     note = str(snapshot.get("harness_note") or "")
     lines.append(f"  note     {'—' if not note else note}")
     return "\n".join(lines)
@@ -66,7 +72,40 @@ def handle(raw_args: str = "", **kwargs) -> str:
             landed = settings.write(group, wanted)
         except Exception as exc:  # PermissionError in a managed install, etc.
             return f"Could not write '{group}': {exc}"
-        return f"{group}: {'on' if landed else 'off'}\n{NEXT_SESSION}"
+        landing = NEXT_GATE if group == "gate" else NEXT_SESSION
+        return f"{group}: {'on' if landed else 'off'}\n{landing}"
+
+    if action == "timeout":
+        if not rest:
+            return USAGE
+        try:
+            value = int(rest[0])
+        except (TypeError, ValueError):
+            return f"timeout refused: expected seconds as an integer, got '{rest[0]}'"
+        try:
+            settings.validate({settings.TIMEOUT_KEY: value})
+            landed = settings.write(settings.TIMEOUT_KEY, value)
+        except settings.Rejected as exc:
+            return f"timeout refused: {exc}"
+        except Exception as exc:
+            return f"Could not write the timeout: {exc}"
+        return (
+            f"gate_timeout: {landed}s\n"
+            "Applies from the NEXT turn (gate settings are read per call by riel_note)."
+        )
+
+    if action == "sync":
+        if not rest or rest[0].lower() not in ("on", "off"):
+            return USAGE
+        wanted = rest[0].lower() == "on"
+        try:
+            landed = settings.write(settings.SYNC_TODOS_KEY, wanted)
+        except Exception as exc:
+            return f"Could not write 'sync_todos': {exc}"
+        return (
+            f"sync_todos: {'on' if landed else 'off'}\n"
+            "Applies to the next mutating tool call (read live per call)."
+        )
 
     if action == "note":
         text = " ".join(rest).strip()

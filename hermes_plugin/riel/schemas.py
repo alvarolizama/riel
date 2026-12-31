@@ -24,9 +24,10 @@ _PARAMS = _load.sibling("riel_engine_params", "engine/params.py")
 _WORKTREE = {
     "type": "string",
     "description": (
-        "Absolute path to the worktree whose .riel/ state to use. "
-        "Omit to use the current session's working directory (the normal case); "
-        "pass it only to address another checkout explicitly."
+        "Absolute path to the worktree whose .riel/ state to use. Omit to "
+        "resolve the session's working directory (recorded terminal cwd, "
+        "TERMINAL_CWD or process cwd). Pass an absolute path explicitly when "
+        "targeting another checkout."
     ),
 }
 
@@ -35,16 +36,15 @@ def _note_properties():
     """`riel_note`'s properties — derived from `engine/params.py`, never re-typed.
 
     The schema, the handler's flag map and the engine's argparse all derive
-    from the one declaration (`_load` owns the two structural rules): an
-    engine-owned parameter (`exit_code`) never reaches the model, and a
-    repeat parameter reaches it as ONE array (`claims`).
+    from the one declaration (`_load` owns the structural rule): a repeat
+    parameter reaches the model as ONE array (`claims`). `timeout` is part of
+    the effective declaration (with a fallback while an older params.py is in
+    place).
     """
     props = {}
-    for param in _PARAMS.NOTE_PARAMS:
-        if param["name"] in _load.NOTE_FORBIDDEN:
-            continue
+    for param in _load.note_params(_PARAMS):
         caller_name = _load.note_caller_name(param)
-        if caller_name != param["name"] or param.get("kind") == "list":
+        if caller_name != param["name"]:
             props[caller_name] = {
                 "type": "array",
                 "items": {"type": "string"},
@@ -68,13 +68,18 @@ def _note_properties():
 RIEL_NOTE = {
     "name": "riel_note",
     "description": (
-        "Write to the Riel run state (.riel/runs/<slug>.md) and run its gates. "
-        "For a gate, pass gates=['G1'], covering='<scope>', claims=['P1'], and "
-        "command='<cmd>' (omit command when G1 declares a frozen '— cmd:'; "
-        "mismatches are refused). The engine runs the command, captures the real "
-        "exit code, and records E# evidence; pass partial=true for intermediate "
-        "runs that should not close gates/claims. Never pass exit_code or confidence. "
-        "Core facts, open questions and closures ride the same tool."
+        "Riel note — write to the Riel run state (.riel/runs/<slug>.md) and run "
+        "its gates. For a gate with a frozen command ('— cmd:') omit command "
+        "(the engine runs it; another is refused); without one, command is "
+        "required. covering is required; claims (array of strings) is optional "
+        "— pass only the claims that command exercises. A gate note returns "
+        "gate_exit_code and gate_passed, and passed == gate_passed (top-level "
+        "exit_code only says the note was written). One note = one kind: gates "
+        "(optional partial=true), core, open+settled_by, or close+evidence — "
+        "never mixed. core takes 'name — fact' (':' or '-' too; max 2 per run; "
+        "1-based core_slot replaces). open needs settled_by; close needs "
+        "evidence of a passed E# in this revision. timeout (seconds, int) "
+        "overrides gate_timeout (default 120; timeout records gate_exit_code 124)."
     ),
     "parameters": {
         "type": "object",
@@ -109,6 +114,7 @@ RIEL_PROJECT = {
             "worktree": _WORKTREE,
         },
         "required": ["verb"],
+        "additionalProperties": False,
     },
 }
 
@@ -118,9 +124,11 @@ RIEL_SHAPE = {
         "Riel shaping — ONE question's evidence, in .riel/shapings/<slug>.md. "
         "verb=new RENDERS the template to stdout with a fresh uid (the editor is "
         "the writing path — params as [\"key=value\", …] fill the placeholders); "
-        "validate checks the structural rules over file (one question, sourced "
-        "F# findings). Riel explains the format and validates it; it never "
-        "authors a shaping."
+        "validate checks structure (7 sections, 1 question, F# with source) AND "
+        "the '— source:' references against the worktree (file exists, line "
+        "range and symbol; a symbol out of range is a warning, not an error). "
+        "With several files in .riel/shapings/, pass file. Riel explains the "
+        "format and validates it; it never authors a shaping."
     ),
     "parameters": {
         "type": "object",
@@ -137,6 +145,7 @@ RIEL_SHAPE = {
             "worktree": _WORKTREE,
         },
         "required": ["verb"],
+        "additionalProperties": False,
     },
 }
 
@@ -144,21 +153,22 @@ RIEL_RUN = {
     "name": "riel_run",
     "description": (
         "Riel run — ONE door for a contract in .riel/runs/<slug>.md, executed "
-        "IN PLACE (several may be active at once; pass run=<slug> to pick one). "
-        "verb=new PRINTS the draft template (you save it yourself — this tool "
-        "never writes it), validate enforces the strict riel-run/v1 format "
-        "(hashing definition + shaping), activate arms the contract so the gate "
-        "enforces it, rebase re-points the execution state, status returns one "
-        "contract's state as ONE JSON object, list enumerates every contract "
-        "with its state, slice extracts one phase (pass phase) as a child packet."
+        "in place. verb=new prints the draft to stdout (you save it in "
+        ".riel/runs/RUTA.md or .riel/runs/mi-slug.md); validate checks draft "
+        "structure, F# anchors and the linked shaping with its sources; "
+        "activate freezes hashes and Basis and opens r1; rebase re-freezes "
+        "hashes after editing Definition/shaping — it REOPENS ALL gates and "
+        "claims (old evidence stays historical and does not count; every gate "
+        "must be rerun); status returns one contract without todos; list "
+        "enumerates contracts (optional filter with run); slice extracts one "
+        "phase (phase required, active contract). Several may be active at "
+        "once: pass run to choose."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "verb": {"type": "string",
                      "description": "One of: new, validate, activate, rebase, status, list, slice."},
-            "template": {"type": "string",
-                         "description": "For verb=new: the template name (default run)."},
             "params": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -167,28 +177,30 @@ RIEL_RUN = {
             "file": {"type": "string",
                      "description": "For validate: an explicit contract path."},
             "run": {"type": "string",
-                    "description": ("Contract slug in .riel/runs/ (or its path). "
-                                    "Optional when only one contract matches; "
-                                    "REQUIRED when several are active.")},
+                    "description": (
+                        "Slug in .riel/runs/ (or path). Omit when only one "
+                        "contract matches; pass on validate/activate/rebase/"
+                        "status/slice when several exist. Optional filter on list."
+                    )},
             "phase": {"type": "string", "description": "For verb=slice: the phase id to extract."},
             "out": {"type": "string",
                     "description": "For verb=slice: packet destination (optional; the packet always prints to stdout)."},
             "worktree": _WORKTREE,
         },
         "required": ["verb"],
+        "additionalProperties": False,
     },
 }
 
 RIEL_CLEAN = {
     "name": "riel_clean",
     "description": (
-        "Riel housekeeping — remove EVERYTHING inside the worktree's .riel/ "
-        "(run.md, project.md, shapings/, runs/, backups and any other file) so a "
-        "new task starts clean. Archiving is OPT-IN: archive=true copies the "
-        "tree into .riel/archive/ and verifies every sha256 BEFORE removing "
-        "anything; that copy survives the wipe. Without it the removal is NOT "
-        "recoverable (.riel/ is gitignored). Ask the user before cleaning a "
-        "worktree whose state is not yours."
+        "Riel clean — remove everything inside the worktree's .riel/ except "
+        ".run.lock and archive/ (runs/ with its slugs, shapings/, project.md "
+        "and any other file) so a new task starts clean. archive=true copies "
+        "the tree into .riel/archive/ and verifies every sha256 BEFORE removing "
+        "anything; without archive there is no recovery (.riel/ is gitignored). "
+        "Ask the user before cleaning a worktree whose state is not yours."
     ),
     "parameters": {
         "type": "object",
@@ -202,17 +214,19 @@ RIEL_CLEAN = {
             },
             "worktree": _WORKTREE,
         },
+        "additionalProperties": False,
     },
 }
 
 RIEL_CHECK = {
     "name": "riel_check",
     "description": (
-        "Riel delivery check on ONE file — the dense-register markers an outer deliverable "
-        "must not leak, plus the explicit text digest of its mermaid graph. Run it before "
-        "handing a packet, a brief or a run to someone else. With mermaid=true it ALSO "
-        "parses every mermaid block with mermaid-cli (when installed), so a diagram no "
-        "renderer accepts never reaches a reader."
+        "Riel check — typographic register review and graph digest for ONE "
+        "external deliverable: the dense-register markers it must not leak, "
+        "plus the text digest of its mermaid graph. It does NOT replace "
+        "riel_run(verb='validate') nor gate evidence. Run it before handing a "
+        "packet, brief or run to someone else. mermaid=true also parses every "
+        "mermaid block with mermaid-cli when installed."
     ),
     "parameters": {
         "type": "object",
@@ -229,18 +243,21 @@ RIEL_CHECK = {
             "worktree": _WORKTREE,
         },
         "required": ["file"],
+        "additionalProperties": False,
     },
 }
 
 RIEL_GUIDE = {
     "name": "riel_guide",
     "description": (
-        "Read Riel's prose on demand — the only door to it. Call it with NO topic for "
-        "the index (each topic with when to use it), with a topic for one guide, or with "
-        "a topic and a section for just that slice. Read the guide that matches the work "
-        "in front of you: 'project' before ordering several shapings, 'run' before "
-        "authoring or executing a contract, 'shaping' before researching one question's "
-        "evidence, 'delegate' before delegating, 'tools' for the tool surface."
+        "Riel guide — read Riel's prose on demand (the only door to it). No "
+        "topic lists the index (each topic with when to use it); with a topic "
+        "you get that guide's SECTION OUTLINE (not the body); section= reads "
+        "one '## heading'; full=true reads the whole body. Read the guide that "
+        "matches the work: 'project' before ordering shapings, 'run' before "
+        "authoring or executing a contract, 'shaping' before researching a "
+        "question's evidence, 'delegate' before delegating, 'tools' for the "
+        "tool surface."
     ),
     "parameters": {
         "type": "object",
@@ -266,8 +283,10 @@ RIEL_GUIDE = {
                     "Only when the task needs all of it."
                 ),
             },
+            "worktree": _WORKTREE,
         },
         "required": [],
+        "additionalProperties": False,
     },
 }
 

@@ -8,8 +8,10 @@ command line and no skills.
 
 The prose reaches the agent through ONE door: the `riel_guide` tool reads
 `guide/<topic>.md` on demand, and the `riel` prompt section publishes what the
-tool catalog cannot — that the prose exists at all, plus the topic list and the
-worktree's ledger state. Nothing registers a skill: a plugin skill never enters
+tool catalog cannot — that the prose exists at all and the topic list. The
+section is static (Hermes freezes the system prompt per session), so live run
+state is read on demand with `riel_run(verb="status")`. Nothing registers a
+skill: a plugin skill never enters
 `<available_skills>`, so it would need this section anyway to be found.
 """
 

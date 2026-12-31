@@ -38,7 +38,7 @@ sys.path.insert(0, str(HERE))
 import _stub_engine as stub  # noqa: E402
 
 MANIFEST = PLUGIN / "plugin.yaml"
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 
 # The package's own tree: the prose (`guide/`), the engine the tools run
 # (`engine/`) and the run/shaping templates (`templates/`). They live here and
@@ -278,23 +278,30 @@ class HandlerTest(unittest.TestCase):
             "claims": ["P1"], "worktree": self.tmp,
         })
         self.assertEqual(payload["exit_code"], 0, payload)
+        self.assertTrue(payload["passed"], payload)
+        self.assertTrue(payload["note_ok"])
+        self.assertEqual(payload["evidence_ids"], ["E1"])
         state = json.loads(self.payload(self.tools.riel_run,
                                         {"verb": "status", "worktree": self.tmp})["stdout"])
         self.assertIsInstance(state, dict, "run status answers ONE JSON object")
-        self.assertTrue(state["gates"][0]["done"])
-        self.assertEqual(state["gates"][0]["exit_code"], 0)
-        self.assertTrue(state["claims"][0]["done"])
-        self.assertEqual(state["evidence"][0]["id"], "E1")
+        self.assertEqual(state["status"], "active")
+        self.assertEqual(state["gates"]["G1"], "passed")
+        self.assertEqual(state["claims"]["P1"], "covered")
+        self.assertEqual(state["evidence"]["total"], 1)
 
     def test_a_failing_gate_is_recorded_not_hidden(self):
         stub.seed(self.tmp, claims=["P1"], gates=["G1"])
-        self.payload(self.tools.riel_note, {
+        payload = self.payload(self.tools.riel_note, {
             "gates": ["G1"], "command": "false", "claims": ["P1"], "worktree": self.tmp,
         })
+        self.assertEqual(payload["exit_code"], 0, "the note was written")
+        self.assertFalse(payload["passed"], "passed mirrors gate_passed")
+        self.assertEqual(payload["gate_exit_code"], 1)
+        self.assertFalse(payload["gate_passed"])
         state = json.loads(self.payload(self.tools.riel_run,
                                         {"verb": "status", "worktree": self.tmp})["stdout"])
-        self.assertEqual(state["gates"][0]["exit_code"], 1)
-        self.assertFalse(state["claims"][0]["done"])
+        self.assertEqual(state["gates"]["G1"], "pending")
+        self.assertEqual(state["claims"]["P1"], "open")
 
     def test_the_caller_never_passes_an_exit_code(self):
         """The exit code in the state comes from the RUN, never from the call."""
@@ -306,8 +313,9 @@ class HandlerTest(unittest.TestCase):
         self.assertIn("unknown parameter", payload["error"])
         state = json.loads(self.payload(self.tools.riel_run,
                                         {"verb": "status", "worktree": self.tmp})["stdout"])
-        self.assertIsNone(state["gates"][0]["exit_code"],
-                          "a rejected caller field never becomes evidence")
+        self.assertEqual(state["gates"]["G1"], "pending",
+                         "a rejected caller field never becomes evidence")
+        self.assertEqual(state["evidence"]["total"], 0)
 
     def test_shape_new_renders_and_does_not_write(self):
         payload = self.payload(self.tools.riel_shape,
@@ -341,7 +349,7 @@ class HandlerTest(unittest.TestCase):
         self.assertTrue(payload["passed"], payload)
         state = json.loads(self.payload(self.tools.riel_run,
                                         {"verb": "status", "worktree": self.tmp})["stdout"])
-        self.assertTrue(state["active"])
+        self.assertEqual(state["status"], "active")
 
     def test_clean_wipes_the_state_and_does_not_archive_by_default(self):
         stub.seed(self.tmp, goal="old task")
@@ -410,7 +418,8 @@ class LoaderRetryTest(unittest.TestCase):
         real = self.tools.ENGINE
         try:
             self.tools.ENGINE = broken
-            payload = json.loads(self.tools.riel_run({"verb": "status", "worktree": tmp}))
+            payload = json.loads(self.tools.riel_run(
+                {"verb": "new", "worktree": tmp}))
             for key in ("tool", "worktree", "exit_code", "passed", "stdout", "stderr"):
                 self.assertIn(key, payload, f"the jammed engine lacks {key}")
             self.assertFalse(payload["passed"])
@@ -418,7 +427,8 @@ class LoaderRetryTest(unittest.TestCase):
             # `hermes plugins update` lands mid-process: the next call retries.
             self.tools.ENGINE = stub.ENGINE_PATH
             self.tools._ENGINE["module"] = None
-            payload = json.loads(self.tools.riel_run({"verb": "status", "worktree": tmp}))
+            payload = json.loads(self.tools.riel_run(
+                {"verb": "new", "worktree": tmp}))
             self.assertEqual(payload["exit_code"], 0, payload)
         finally:
             self.tools.ENGINE = real

@@ -934,10 +934,10 @@ class SinkTests(TempDirTest):
         stdout, stderr = sys.stdout, sys.stderr
         out, err = io.StringIO(), io.StringIO()
         code = engine.run_verb(
-            ["run", "new", "--template", "bogus"], worktree=self.tmp,
+            ["run", "new", "--bogus-option"], worktree=self.tmp,
             out=out, err=err)
         self.assertEqual(code, 2)
-        self.assertIn("invalid choice", err.getvalue())
+        self.assertIn("unrecognized arguments", err.getvalue())
         self.assertIs(sys.stdout, stdout)
         self.assertIs(sys.stderr, stderr)
         self.assertEqual(out.getvalue(), "")
@@ -2089,7 +2089,7 @@ class PostelParserTests(TempDirTest):
         assert spec is not None and spec.loader is not None
         eng = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(eng)
-        self.assertEqual(eng.VERSION, "5.0.0")
+        self.assertEqual(eng.VERSION, "5.1.0")
 
         self.assertEqual(eng._clauses("a -- b – c — d"), ["a", "b", "c", "d"])
         shaping = (
