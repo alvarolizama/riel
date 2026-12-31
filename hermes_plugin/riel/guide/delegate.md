@@ -1,83 +1,34 @@
 ---
 topic: delegate
-trigger: "Use when splitting a Riel run into subagents: immutable run slices, isolated worktrees, candidate JSON results and parent-side re-verification before Evidence."
-version: 2.4.0
+trigger: "Use when splitting a Riel contract across subagents: phase slice briefs with exact allowlists (Mode A) or a whole contract in its own git worktree (Mode B), with parent-side verification."
+version: 6.0.0
 ---
-# delegate — One run, several workers
+# delegate — Splitting a contract across workers
 
-The parent owns `.riel/runs/<slug>.md` and is its only writer. Children receive
-`run slices`: immutable packets carrying the global sections (Objective, Context
-with Basis/Why/Context keywords, Deliverable, Constraints, DO NOT) plus ONE
-`### F#: <title>` block copied verbatim — its steps, its `#### Claims`, its
-`#### Gates`, its `#### Deliverable`. No other phase travels. They do not
-receive mutable State, Evidence, the Scope section or the whole shaping.
+The parent owns acceptance of proof. Children may edit code or run their own contract in a separate worktree, but a child's summary is never evidence.
 
-## Dispatch
+## Two ways to delegate
 
-Only graph-independent work with disjoint files may execute in parallel. Give
-each child its own `git worktree`, an exact file allowlist and one structured
-return schema — a separate worktree is the real isolation (its own `.riel/`,
-build tree and git status); sibling children in one worktree share all three.
-The parent re-checks the current contract is active and notes its revision
-before dispatch; work outside those constraints is escalated instead of
-reinterpreted.
+Use one mode per wave and never mix them. Mode A (the default) keeps the contract, its `.riel/` state and `riel_note` in the parent: the child edits files from a phase slice brief and the parent records evidence. Mode B gives a whole contract to a child in its own `git worktree` with its own `.riel/`, so the child can create, run and note; the parent verifies evidence and code seams afterwards. In both modes the parent is the only party that accepts proof: a child's summary is a claim, never evidence.
 
-Every path a brief hands a child is absolute, and inside a worktree NOTHING may
-live outside `.riel/`: a relative `backup-runs/<slug>.bak.md` resolves against
-the child's cwd — the worktree root — and drops an untracked directory there.
-Session artifacts go under `.riel/` (`.riel/backups/<slug>.bak.md`) or to an
-absolute scratch path outside any worktree, never beside `.riel/` and never at
-its root. After every child require `git status --porcelain` to show only the
-allowlisted files: an unexpected `?? <dir>/` is a failed wave, not noise.
+## Mode A: phase slice brief
 
-A slice is generated with `riel_run(verb="slice", phase="F2", run="<slug>")`
-(`phase` is REQUIRED and positional; the contract must be ACTIVE — slicing a
-draft is refused). `run` is required when several contracts are active. The
-packet is self-validating: its `§F1#2` anchors and `shaping:F#` resolve against
-its own copied block and frozen Basis, with no external shaping file. Use it
-after the phase's DAG predecessors pass (`ready_phases` lists all phases whose
-predecessors are complete, so parallel branches become ready together). The
-child must know the `run_revision`, gate and claim IDs, the command runner
-(including frozen gate commands and `allow`/`deny` globs in Constraints/DO NOT)
-and the expected output. Inherited slices do not activate new runs.
+Generate a slice with `riel_run(verb="slice", slug="slug", phase="F1")`. It returns a JSON `slice` object with the run's global fields (`slug`, `title`, `objective`, `context`, `deliverable`, `constraints`, `do_not`, `scope`) and one phase (`id`, `title`, `steps`, `depends_on`, `claims`, `gates`). Write the brief to a file under `.riel/` or to an absolute scratch path outside the worktree, and give the child only that absolute path.
 
-## Return
+The brief must state: the absolute worktree path; the exact file allowlist (and the matching `scope.allow` and `deny` globs); the gates and `proves` claims that will measure the work; what is already implemented; pre-existing failing tests that are not the child's task; and a hard prohibition on calling any `riel_*` tool. The parent owns `.riel/`; a child calling `riel_note` would re-run gates or mutate state under the parent. Tell the child to stop and report when work exceeds the allowlist or needs a design decision.
 
-A child returns candidate observations such as files changed, command, exit
-code, `covering`, and which declared claims and gate it addressed. Those claims
-are not durable evidence yet. A self-reported `passed: true` is never enough.
+## Mode A: parent verifies and records
 
-The parent integrates the diff and calls `riel_note` with the specific gate,
-claims, `covering`, and — only when the gate has no frozen command — `command`.
-When the gate declares `— cmd:` (or backticks), omit `command`: the engine runs
-the frozen command itself and refuses any different one. Riel executes the
-command in the parent worktree and records its actual exit code, `diff_stat`
-(warning if test files were modified), and any `SCOPE VIOLATION`. The parent
-reads the tool envelope: `passed` equals `gate_passed`, `gate_exit_code` is the
-real command result, and `exit_code: 0` only means the note was written.
-`partial=true` never satisfies a gate or claim; any content change after passing
-evidence sets `dirty_since_evidence` until re-verified. Only then is Evidence
-appended and the next DAG work enabled.
+When the child returns, the parent checks `git status --porcelain` and the untracked files against the allowlist before trusting anything. An unexpected untracked directory is a failed wave, not noise. Read the changed diff, confirm the claimed work is present, then run the gates yourself with `riel_note(gates=[...], slug="slug")` — omit `command` for frozen gates, let `proves` cover claims, and read `passed` from the envelope. Only the engine-captured exit code becomes evidence.
 
-## Failure and revision
+## Mode B: whole contract in its own worktree
 
-If the work exceeds scope, changes intent or requires unregistered files, the
-child stops with the exact conflict. If a gate fails, return failure and the
-relevant log; do not rewrite the claim or the Definition. An unresolved design
-question returns to shaping without pretending the existing evidence covers it.
+Give the child its own `git worktree` checkout and have it create and drive the contract there, with its own `.riel/`. Pass the absolute `worktree` argument on every `riel_*` call, because the default resolver can point at the parent's directory or the gateway cwd. You can create the contract in the child worktree with `riel_run(verb="create", worktree="/absolute/child")` from the parent, or let the child create it, but only one owner writes `.riel/` at a time.
 
-A `run rebase` bumps the revision and **reopens ALL gates and claims** of the
-run: older evidence stays as history with an old `revision` and does not count,
-so every gate must be re-run. Treat rebase as expensive: do not trigger it for
-trivial edits without weighing the full re-verification cost. Never merge stale
-proof into a new revision; re-slice and rerun the required gates. Editing a
-sibling shaping does not stale this run.
+The parent verifies before merging: read `riel_run(verb="status", slug="slug", worktree="/absolute/child")` and confirm `done`, gate states and `evidence_ids`; inspect the evidence rows; then inspect the actual code seams (wiring, imports, call sites) with a revert-probe — revert the claimed change locally and confirm the expected test or gate fails, then restore it. Never accept the child's summary or its self-reported results as proof.
 
-## State surfaces
+## Parallelism rules and change discipline
 
-Only the parent calls `riel_note`, `riel_clean`, `activate` or `rebase`. After a
-successful mutation it reads run status and refreshes the session checks
-through `riel_run` (the tool syncs the TodoStore only after mutations: `note`
-from its own JSON, `activate`/`rebase` with one auxiliary status call; reads
-never touch it). Intermediate notes, chat transcripts and child worktrees are
-not durable finished state.
+Only graph-independent work on disjoint files runs in parallel. Two children editing the same compilation module must be serialized or placed in separate worktrees; a shared wiring file (router, registry, entry point) has exactly one owner. Each worktree is its own isolation boundary for build tree, git status, scope baseline and `.riel/`.
+
+While children are writing, do not change frozen gate commands or the shape of the contract they are working against. Changing a gate `cmd` through `riel_run(verb="update")` reopens only that gate (the response lists `reopened_gates`), so it is cheap in Riel, but a running child is still working from the old command and brief. Update the contract between waves, then re-slice if a phase changed.

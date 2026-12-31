@@ -139,48 +139,6 @@ def worktree(kwargs: Optional[dict] = None, explicit: Optional[str] = None,
     return os.getcwd()
 
 
-def envelope(tool: str, worktree: str = "", exit_code: int = 0,
-             stdout: str = "", stderr: str = "", **fields) -> dict:
-    """The ONE result shape every tool answers with.
-
-    ``{tool, worktree, exit_code, passed, stdout, stderr}`` plus the tool's own
-    keys. ``passed`` is derived, never passed in — a caller that folds tools
-    reads the same two keys from all of them.
-    """
-    payload = {
-        "tool": tool,
-        "worktree": worktree,
-        "exit_code": exit_code,
-        "passed": exit_code == 0,
-        "stdout": stdout,
-        "stderr": stderr,
-    }
-    payload.update(fields)
-    return payload
-
-
-def error(message: str, tool: str = "", worktree: str = "", **fields) -> dict:
-    """The one refusal shape — the shared envelope at ``exit_code`` 1 + ``error``.
-
-    A negative answer speaks the same six keys as a positive one (a caller
-    folds tools without asking which failure it hit); ``error`` carries the
-    reason for the callers that read only that.
-    """
-    payload = envelope(tool, worktree, exit_code=1, stdout="", stderr=str(message))
-    payload["error"] = message
-    payload.update(fields)
-    return payload
-
-
-# `riel_note`'s parameters are declared once in ``engine/params.py`` and reach
-# the tool as-is (a ``repeat: True`` entry becomes ONE array under the plural
-# name: ``claim`` → ``claims``, ``gate`` → ``gates``).
-def note_params(params_module=None) -> list:
-    """The declared `riel_note` parameters, straight from ``params.py``."""
-    module = params_module or sibling("riel_engine_params", "engine/params.py")
-    return list(module.NOTE_PARAMS)
-
-
-def note_caller_name(param: dict) -> str:
-    """The tool-parameter name a caller uses for the params.py entry *param*."""
-    return param["name"] + "s" if param.get("repeat") else param["name"]
+# v6: the engine has a single JSON dispatch entry point and no `params.py`;
+# tool parameters are declared once in `schemas.py` (each tool's accepted keys
+# are mirrored in `tools.py` and asserted equal by the test suite).

@@ -1,22 +1,12 @@
-"""The tool contract as the MODEL sees it: first line, budget, and the verbs.
+"""The tool contract as the MODEL sees it: six schemas, closed roots, verbs.
 
-A tool description is not documentation — it is the routing signal. With
-progressive disclosure the model reads a one-line entry per tool in the
-`tool_search` catalog, and the line it reads is the description's first
-sentence. So the first sentence has to name the family (`Riel`) inside the
-window that actually survives, and the rest of the description carries the
-detail only a reader that already chose the tool will pay for.
-
-The verb surfaces are pinned here against the HANDLERS too: a verb the schema
-promises must be one the handler accepts, and a verb it refuses must be
-refused with the allowed list — the model reads that list to recover.
-
-Stdlib only, no Hermes: the schemas and handlers are loaded from the package
-(the handlers against the stub engine, so verb surfaces are exercised, not
-assumed).
+A tool description is the routing signal: the first sentence has to name the
+family (`Riel`) inside the deferred-catalog window. The schema properties are a
+PROMPT PROMISE (Hermes refuses undeclared names before the handler for
+`additionalProperties: false` schemas), so every handler's accepted key set is
+asserted EQUAL to its schema properties.
 """
 
-import json
 import os
 import shutil
 import sys
@@ -31,231 +21,154 @@ PLUGIN = REPO / "hermes_plugin" / "riel"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 
-import _stub_engine as stub  # noqa: E402
 from hermes_plugin.riel import schemas, tools  # noqa: E402
 
-stub.install(tools)
-
-# The window the deferred `tool_search` catalog shows for a tool (measured on a
-# live prompt: `- riel_run: Riel run — ONE door for the contract`).
 CATALOG_WINDOW = 60
 DESC_MAX_CHARS = 1_200
-
-SEVEN_TOOLS = frozenset({
+SIX_TOOLS = (
     "riel_guide", "riel_project", "riel_shape", "riel_run", "riel_note",
-    "riel_clean", "riel_check",
-})
+    "riel_clean",
+)
 
 
 class SchemaContractTest(unittest.TestCase):
+    def test_exactly_six_schemas_in_plugin_order(self):
+        self.assertEqual(tuple(s["name"] for s in schemas.SCHEMAS), SIX_TOOLS)
+        self.assertEqual(set(tools.HANDLERS), set(SIX_TOOLS))
+        self.assertNotIn("riel_check", tools.HANDLERS)
+
     def test_every_description_names_riel_inside_the_catalog_window(self):
         for schema in schemas.SCHEMAS:
             head = schema["description"][:CATALOG_WINDOW].lower()
-            self.assertIn("riel", head, f"{schema['name']} hides its family from the catalog line")
+            self.assertIn("riel", head,
+                          f"{schema['name']} hides its family from the catalog line")
 
     def test_every_description_opens_with_one_actionable_sentence(self):
         for schema in schemas.SCHEMAS:
             first = schema["description"].split(". ")[0]
-            self.assertLessEqual(len(first), 220, f"{schema['name']}: first sentence runs long")
+            self.assertLessEqual(len(first), 220,
+                                 f"{schema['name']}: first sentence runs long")
 
     def test_descriptions_stay_within_their_token_budget(self):
         for schema in schemas.SCHEMAS:
-            self.assertLessEqual(len(schema["description"]), DESC_MAX_CHARS, schema["name"])
+            self.assertLessEqual(len(schema["description"]), DESC_MAX_CHARS,
+                                 schema["name"])
 
-    def test_every_tool_declares_an_object_schema(self):
+    def test_every_tool_declares_a_closed_object_schema(self):
         for schema in schemas.SCHEMAS:
-            self.assertEqual(schema["parameters"]["type"], "object", schema["name"])
+            params = schema["parameters"]
+            self.assertEqual(params["type"], "object", schema["name"])
+            self.assertIs(params.get("additionalProperties"), False, schema["name"])
 
     def test_every_tool_declares_a_worktree_uniformly(self):
-        """All seven tools accept `worktree`; `riel_guide` ignores its state."""
         for schema in schemas.SCHEMAS:
             self.assertIn("worktree", schema["parameters"]["properties"], schema["name"])
-            self.assertNotIn("worktree", schema["parameters"].get("required", []), schema["name"])
-        guide = next(s for s in schemas.SCHEMAS if s["name"] == "riel_guide")
-        self.assertEqual(guide["parameters"]["properties"]["worktree"], schemas._WORKTREE)
+            self.assertNotIn("worktree", schema["parameters"].get("required", []),
+                             schema["name"])
+
+    def test_schema_properties_match_handler_accepted_keys_exactly(self):
+        for schema in schemas.SCHEMAS:
+            name = schema["name"]
+            props = set(schema["parameters"]["properties"])
+            self.assertEqual(props, set(tools.ACCEPTED[name]),
+                             f"{name}: schema properties drift from handler args")
+            self.assertEqual(props, set(tools.ACCEPTED[name]))
+
+    def test_no_tool_takes_argv(self):
+        for schema in schemas.SCHEMAS:
+            props = schema["parameters"]["properties"]
+            for banned in ("args", "argv", "flags", "command_b64"):
+                self.assertNotIn(banned, props,
+                                 f"{schema['name']} smuggles a command line ({banned})")
+
+    def test_spec_stays_an_open_object(self):
+        for name in ("riel_project", "riel_shape", "riel_run"):
+            props = next(s for s in schemas.SCHEMAS if s["name"] == name)[
+                "parameters"]["properties"]
+            self.assertEqual(props["spec"]["type"], "object", name)
+            self.assertIsNot(props["spec"].get("additionalProperties"), False, name)
 
 
-class TypedToolsTest(unittest.TestCase):
-    """Every verb the prose needs is a TYPED tool — no argv, no bare subcommand."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="riel-tools-test-")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def call(self, name, args=None):
-        return json.loads(tools.HANDLERS[name]({**(args or {}), "worktree": self.tmp}))
-
+class VerbAndKeySurfaceTest(unittest.TestCase):
     def schema(self, name):
         return next(s for s in schemas.SCHEMAS if s["name"] == name)
 
-    def test_no_tool_takes_argv(self):
-        """The line the user drew: a tool never carries a command line as data."""
-        for schema in schemas.SCHEMAS:
-            props = schema["parameters"]["properties"]
-            for banned in ("args", "argv", "flags"):
-                self.assertNotIn(banned, props, f"{schema['name']} smuggles a command line ({banned})")
-
-    def test_the_surface_is_the_seven_tools_the_prose_calls(self):
-        self.assertEqual(set(tools.HANDLERS), set(SEVEN_TOOLS))
-        self.assertEqual({s["name"] for s in schemas.SCHEMAS}, set(SEVEN_TOOLS))
-
     def test_project_declares_and_refuses_its_verbs(self):
-        spelled = self.schema("riel_project")["parameters"]["properties"]["verb"]["description"]
+        props = self.schema("riel_project")["parameters"]["properties"]
         for verb in tools.PROJECT_VERBS:
-            self.assertIn(verb, spelled)
-        payload = self.call("riel_project", {"verb": "activate"})
-        self.assertIn("unsupported verb", payload["error"])
-        self.assertEqual(payload["allowed"], list(tools.PROJECT_VERBS))
+            self.assertIn(verb, props["verb"]["description"])
+        self.assertEqual(set(props["verb"]["enum"]), set(tools.PROJECT_VERBS))
+        payload = tools.riel_project({"verb": "activate", "worktree": "/tmp"})
+        data = __import__("json").loads(payload)
+        self.assertFalse(data["ok"])
+        self.assertIn("unsupported verb", data["error"])
+        self.assertEqual(data["allowed"], list(tools.PROJECT_VERBS))
 
-    def test_run_declares_and_refuses_its_verbs(self):
-        spelled = self.schema("riel_run")["parameters"]["properties"]["verb"]["description"]
+    def test_run_declares_and_refuses_its_twelve_verbs(self):
+        props = self.schema("riel_run")["parameters"]["properties"]
         for verb in tools.RUN_VERBS:
-            self.assertIn(verb, spelled)
-        payload = self.call("riel_run", {"verb": "digest"})
+            self.assertIn(verb, props["verb"]["description"])
+        self.assertEqual(set(props["verb"]["enum"]), set(tools.RUN_VERBS))
+        self.assertEqual(len(tools.RUN_VERBS), 12)
+        for gone in ("new", "rebase", "check"):
+            self.assertNotIn(gone, tools.RUN_VERBS)
+        payload = __import__("json").loads(tools.riel_run(
+            {"verb": "rebase", "worktree": "/tmp"}))
         self.assertIn("unsupported verb", payload["error"])
         self.assertEqual(payload["allowed"], list(tools.RUN_VERBS))
 
     def test_shape_declares_and_refuses_its_verbs(self):
-        spelled = self.schema("riel_shape")["parameters"]["properties"]["verb"]["description"]
+        props = self.schema("riel_shape")["parameters"]["properties"]
         for verb in tools.SHAPE_VERBS:
-            self.assertIn(verb, spelled)
-        payload = self.call("riel_shape", {"verb": "activate"})
+            self.assertIn(verb, props["verb"]["description"])
+        self.assertEqual(set(props["verb"]["enum"]), set(tools.SHAPE_VERBS))
+        payload = __import__("json").loads(tools.riel_shape(
+            {"verb": "new", "worktree": "/tmp"}))
         self.assertIn("unsupported verb", payload["error"])
         self.assertEqual(payload["allowed"], list(tools.SHAPE_VERBS))
 
-    def test_the_guide_is_the_door_the_prose_names(self):
-        described = self.schema("riel_guide")["parameters"]["properties"]
-        self.assertIn("topic", described)
-        self.assertIn("section", described)
+    def test_clean_takes_force_and_never_scope_or_archive(self):
+        props = self.schema("riel_clean")["parameters"]["properties"]
+        self.assertIn("force", props)
+        self.assertEqual(props["force"]["type"], "boolean")
+        for gone in ("scope", "file", "archive"):
+            self.assertNotIn(gone, props)
+        self.assertIn("archives by default", self.schema("riel_clean")["description"])
 
-    def test_run_new_prints_the_draft_and_does_not_write(self):
-        payload = self.call("riel_run", {"verb": "new", "params": ["name=demo"]})
-        self.assertTrue(payload["passed"], payload)
-        self.assertIn("# Run:", payload["stdout"])
-        self.assertEqual(payload["tool"], "riel_run")
-        self.assertEqual(payload["verb"], "new")
-        self.assertFalse((Path(self.tmp) / ".riel" / "runs").exists(),
-                         "the tool returns the draft; the agent writes .riel/runs/<slug>.md itself")
-
-    def test_run_new_rejects_a_parameter_that_is_not_key_equals_value(self):
-        payload = self.call("riel_run", {"verb": "new", "params": ["name"]})
-        self.assertIn("key=value", payload["error"])
-
-    def test_run_status_answers_one_json_object(self):
-        self.call("riel_note", {"core": "fact — x"})
-        payload = self.call("riel_run", {"verb": "status"})
-        self.assertTrue(payload["passed"], payload)
-        self.assertEqual(payload["verb"], "status")
-        state = json.loads(payload["stdout"])
-        self.assertIsInstance(state, dict, "status is an object, never the old list")
-        for key in ("exit_code", "passed", "stdout", "stderr"):
-            self.assertIn(key, payload)
-
-    def test_run_slice_needs_a_phase(self):
-        self.assertIn("needs 'phase'", self.call("riel_run", {"verb": "slice"})["error"])
-
-    def test_run_without_a_worktree_directory_is_a_negative_envelope(self):
-        payload = json.loads(tools.HANDLERS["riel_run"](
-            {"verb": "status", "worktree": os.path.join(self.tmp, "nope")}))
-        for key in ("tool", "worktree", "exit_code", "passed", "stdout", "stderr"):
-            self.assertIn(key, payload)
-        self.assertIn("error", payload)
-
-    def test_clean_takes_an_archive_flag_and_no_scope(self):
-        """The envelope reports the TOOL; the engine's flags are implementation."""
-        described = self.schema("riel_clean")["parameters"]["properties"]
-        self.assertIn("archive", described)
-        self.assertEqual(described["archive"]["type"], "boolean")
-        self.assertNotIn("scope", described, "clean wipes all of .riel/ — there is no scope")
-        payload = self.call("riel_clean", {})
-        self.assertEqual(payload["tool"], "riel_clean")
-        self.assertNotIn("verb", payload)
-        self.assertNotIn("command", payload)
-        self.assertIn("no longer takes 'scope'",
-                      self.call("riel_clean", {"scope": "all"})["error"])
-
-    def test_note_declares_the_gate_surface(self):
-        described = self.schema("riel_note")["parameters"]["properties"]
-        for name in ("gates", "command", "covering", "claims", "worktree"):
-            self.assertIn(name, described, name)
-        self.assertEqual(described["claims"]["type"], "array")
-        self.assertEqual(described["gates"]["type"], "array")
-        self.assertNotIn("exit_code", described,
+    def test_note_schema_covers_the_v6_contract(self):
+        note = self.schema("riel_note")
+        props = note["parameters"]["properties"]
+        for name in ("run", "slug", "gates", "command", "covering", "claims",
+                     "partial", "timeout", "text", "decision", "open",
+                     "settled_by", "close", "answer", "evidence", "worktree"):
+            self.assertIn(name, props, name)
+        self.assertEqual(props["gates"]["type"], "array")
+        self.assertEqual(props["claims"]["type"], "array")
+        self.assertEqual(props["timeout"]["type"], "integer")
+        self.assertEqual(props["partial"]["type"], "boolean")
+        self.assertNotIn("exit_code", props,
                          "the engine records the exit code; the model never passes one")
+        text = note["description"]
+        for phrase in ("proves", "passed", "Omit command for gates with a frozen cmd",
+                       "ok", "gate_timeout", "close accepts"):
+            self.assertIn(phrase, text, phrase)
 
-    def test_note_without_content_flags_refuses_and_names_what_it_accepts(self):
-        payload = self.call("riel_note", {})
-        self.assertIn("error", payload)
-        self.assertIn("accepted", payload)
-        self.assertIn("gates", payload["accepted"])
-        self.assertIn("claims", payload["accepted"])
+    def test_guide_description_names_every_shipped_topic(self):
+        described = self.schema("riel_guide")["parameters"]["properties"]["topic"]["description"]
+        guide = __import__("hermes_plugin.riel.guide", fromlist=["topics"])
+        for topic in guide.topics():
+            self.assertIn(topic, described, topic)
 
-    def test_note_rejects_a_claims_array_that_is_not_strings(self):
-        payload = self.call("riel_note", {"claims": [1, 2]})
-        self.assertIn("array of strings", payload["error"])
-
-    def test_note_rejects_confidence_and_exposes_partial_boolean(self):
-        described = self.schema("riel_note")["parameters"]["properties"]
-        self.assertNotIn("confidence", described)
-        self.assertIn("partial", described)
-        self.assertEqual(described["partial"]["type"], "boolean")
-        bad = self.call("riel_note", {"gates": ["G1"], "command": "true", "confidence": 15})
-        self.assertEqual(bad["exit_code"], 1)
-        self.assertIn("unknown parameter", bad["error"])
-
-    def test_note_elevates_gate_exit_code_and_gate_passed(self):
-        stub.seed(self.tmp, claims=["P1"], gates=["G1"])
-        ok = self.call("riel_note", {
-            "gates": ["G1"], "command": "true", "covering": "all", "claims": ["P1"],
-        })
-        for key in ("tool", "worktree", "exit_code", "passed", "stdout", "stderr"):
-            self.assertIn(key, ok)
-        self.assertEqual(ok["exit_code"], 0)
-        self.assertTrue(ok["passed"])
-        self.assertEqual(ok["gate_exit_code"], 0)
-        self.assertTrue(ok["gate_passed"])
-
-        partial = self.call("riel_note", {
-            "gates": ["G1"], "command": "true", "covering": "wip", "partial": True,
-        })
-        self.assertEqual(partial["exit_code"], 0)
-        self.assertFalse(partial["passed"],
-                         "partial evidence does not pass the gate, so passed mirrors gate_passed")
-        self.assertTrue(partial["note_ok"])
-        self.assertEqual(partial["gate_exit_code"], 0)
-        self.assertFalse(partial["gate_passed"])
-
-        fail = self.call("riel_note", {
-            "gates": ["G1"], "command": "false", "covering": "all", "partial": False,
-        })
-        self.assertEqual(fail["exit_code"], 0, "the note was written")
-        self.assertTrue(fail["note_ok"])
-        self.assertFalse(fail["passed"])
-        self.assertEqual(fail["gate_exit_code"], 1)
-        self.assertFalse(fail["gate_passed"])
-
-    def test_check_runs_both_halves_on_one_file(self):
-        target = os.path.join(self.tmp, "doc.md")
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write("# Doc\n\n```mermaid\nflowchart TD\n  A[\"x\"] --> B[\"y\"]\n```\n")
-        payload = self.call("riel_check", {"file": target})
-        self.assertIn("ship", payload)
-        self.assertIn("digest", payload)
-        self.assertEqual(payload["ship"]["exit_code"], 0, payload)
-        self.assertNotIn("mermaid", payload, "the parser-level half is opt-in")
-
-    def test_check_answers_with_the_shared_envelope(self):
-        """A composite tool still speaks the envelope every other tool speaks."""
-        target = os.path.join(self.tmp, "doc.md")
-        with open(target, "w", encoding="utf-8") as handle:
-            handle.write("# Doc\n")
-        payload = self.call("riel_check", {"file": target})
-        for key in ("tool", "worktree", "exit_code", "passed", "stdout", "stderr"):
-            self.assertIn(key, payload, f"riel_check misses {key}")
-        self.assertEqual(payload["tool"], "riel_check")
-        self.assertEqual(payload["exit_code"], 0 if payload["passed"] else 1)
+    def test_run_and_note_descriptions_mention_v6_semantics(self):
+        run = self.schema("riel_run")["description"]
+        self.assertIn("reopened_gates", run)
+        self.assertIn("Evidence is valid by gate command", run)
+        self.assertNotIn("rebase", run.lower())
+        self.assertNotIn("new", run.lower().split())
+        self.assertNotIn("RUTA.md", run)
+        note = self.schema("riel_note")["description"]
+        self.assertIn("proves", note)
+        self.assertIn("one kind", note)
 
 
 if __name__ == "__main__":

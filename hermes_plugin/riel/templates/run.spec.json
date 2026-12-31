@@ -1,0 +1,55 @@
+{
+  "objective": "Filter orders by tenant",
+  "title": "Tenant order filter",
+  "context": "Orders are shared across tenants; the owner wants tenant isolation.",
+  "deliverable": "A query filter plus tests",
+  "constraints": ["stdlib only", "keep public API unchanged"],
+  "do_not": ["do not touch migrations"],
+  "scope": {
+    "allow": ["lib/**", "test/**"],
+    "deny": ["priv/**"]
+  },
+  "phases": [
+    {
+      "id": "F1",
+      "title": "Query filter",
+      "steps": [
+        "Read the orders context",
+        "Add a where tenant_id clause",
+        "Run the query tests"
+      ],
+      "depends_on": [],
+      "claims": [
+        {"id": "P1", "text": "Tenants never mix in listings"}
+      ],
+      "gates": [
+        {
+          "id": "G1",
+          "label": "query tests",
+          "cmd": "mix test test/query_test.exs",
+          "proves": ["P1"]
+        }
+      ]
+    },
+    {
+      "id": "F2",
+      "title": "HTTP boundary",
+      "steps": [
+        "Thread the tenant into the controller",
+        "Run the controller tests"
+      ],
+      "depends_on": ["F1"],
+      "claims": [
+        {"id": "P2", "text": "Controller returns only the caller's tenant rows"}
+      ],
+      "gates": [
+        {
+          "id": "G2",
+          "label": "controller tests",
+          "cmd": "mix test test/controller_test.exs",
+          "proves": ["P2"]
+        }
+      ]
+    }
+  ]
+}

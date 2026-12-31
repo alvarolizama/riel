@@ -1,390 +1,439 @@
-"""Regression tests for the `pre_verify` gate (the Riel run rule, v2).
+"""Regression tests for the `pre_verify` gate (Riel v6 semantics).
 
-Stdlib-only and Hermes-free: the gate's decision is a pure function over a
-worktree, so the whole contract is testable without an agent loop. The Hermes-
-side dispatch (signature inspection, `invoke_hook`, the continue directive) is
-exercised separately by `hermes_plugin/probe-session-cwd.py`, which needs a
-real Hermes install.
-
-The gate reads the ACTIVE contracts (`.riel/runs/<slug>.md`) through the engine's safe
-in-process path — the suite points `hooks.tools` at the stub engine and drives
-real gate commands (`true` / `false`) through `riel_note`. Claims and gates
-are created by the DEFINITION (`stub.seed`); the note only ever executes gates and
-records evidence. A worktree with no contract in `.riel/runs/` is NEVER
-gated.
-
-Run:
-    python3 -m unittest discover -s tests -v
+Stdlib-only and Hermes-free: `tools._call_engine` is mocked to return the
+engine's `run list` response shape, and the hook is driven through the public
+functions. A contract counts only when `lifecycle == "active"` and `done` is
+false; a run with an open question waits for its owner; messages never mention
+`rebase`, `stale` or `reviértelos`.
 """
 
-import importlib.machinery
-import importlib.util
-import json
 import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from types import MappingProxyType
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 PLUGIN = REPO / "hermes_plugin" / "riel"
 
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO))
 
-import _stub_engine as stub  # noqa: E402
+from hermes_plugin.riel import hooks  # noqa: E402
 
 
-def load_module(name, path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    if spec is None:  # pragma: no cover
-        raise RuntimeError(f"could not build a module spec for {path}")
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+def fake_hermes(values=None):
+    live = dict(values or {})
+    module = types.ModuleType("hermes_cli.config")
+    setattr(module, "load_config_readonly",
+            lambda: MappingProxyType(
+                {"plugins": MappingProxyType(
+                    {"entries": MappingProxyType(
+                        {"riel": MappingProxyType(
+                            {"settings": MappingProxyType(live)})})})}))
+    package = types.ModuleType("hermes_cli")
+    setattr(package, "config", module)
+    sys.modules["hermes_cli"] = package
+    sys.modules["hermes_cli.config"] = module
+    return live
+
+
+def drop_fake_hermes():
+    for name in list(sys.modules):
+        if name.startswith("hermes_cli"):
+            sys.modules.pop(name, None)
+
+
+def contract(slug="demo", lifecycle="active", done=False, claims=None, gates=None,
+             open_=None, scope=None, stuck=None, focus=None, error=None):
+    data = {
+        "slug": slug,
+        "lifecycle": lifecycle,
+        "done": done,
+        "rev": 1,
+        "claims": claims if claims is not None else {"P1": "open"},
+        "gates": gates if gates is not None else {"G1": "pending"},
+        "open": open_ if open_ is not None else {},
+        "scope_violations": scope or [],
+        "stuck_gates": stuck or {},
+        "current_phase": "F1",
+        "ready_phases": ["F1"],
+        "next": "run G1",
+        "focus": focus if focus is not None else {
+            "phase": "F1", "pending_gates": [], "open_claims": [], "do_not": [],
+        },
+    }
+    if error is not None:
+        data["error"] = error
+    return data
+
+
+def listing(*contracts):
+    return {"ok": True, "contracts": list(contracts)}
 
 
 class GateTestCase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.hooks = load_module("riel_hooks", PLUGIN / "hooks.py")
-        # The gate reaches the engine through ITS tools reference — the same
-        # object `assess` resolves — so installing the stub there covers the
-        # whole gate without touching the packaged engine's file.
-        stub.install(cls.hooks.tools)
-
     def setUp(self):
+        self.live = fake_hermes({})
+        hooks.SETTINGS.update({"enabled": True, "attempts": 1})
         self.tmp = tempfile.mkdtemp(prefix="riel-gate-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        drop_fake_hermes()
 
-    def seed(self, claims=("P1",), gates=("G1",), **extra):
-        """A prepared run: claims and gates exist, none executed yet."""
-        return stub.seed(self.tmp, claims=list(claims), gates=list(gates), **extra)
+    def make_worktree(self):
+        root = tempfile.mkdtemp(prefix="riel-gate-wt-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        runs = Path(root) / ".riel" / "runs"
+        runs.mkdir(parents=True)
+        (runs / "demo.json").write_text('{"slug": "demo"}', encoding="utf-8")
+        return root
 
-    def run_gate(self, command, worktree=None, gates=("G1",), claims=("P1",)):
-        """Execute a gate through the real handler path (the note wrapper)."""
-        payload = json.loads(self.hooks.tools.riel_note({
-            "gates": list(gates), "command": command, "covering": "all",
-            "claims": list(claims), "worktree": worktree or self.tmp,
-        }))
-        self.assertEqual(payload["exit_code"], 0, payload)
-        return payload
+    def engine(self, result):
+        return mock.patch.object(hooks.tools, "_call_engine", return_value=result)
+
+    def assert_safe_message(self, message):
+        lowered = message.lower()
+        for word in ("rebase", "stale", "reviértelos"):
+            self.assertNotIn(word, lowered, message)
 
 
 class FindWorktreeTest(GateTestCase):
     def test_walks_up_from_an_edited_file(self):
-        self.seed()
-        self.run_gate("false")
-        nested = Path(self.tmp) / "lib" / "nested" / "file.ex"
-        worktree = self.hooks.find_worktree([str(nested)])
-        self.assertEqual(worktree, os.path.realpath(self.tmp))
+        root = self.make_worktree()
+        nested = Path(root) / "lib" / "nested" / "file.ex"
+        worktree = hooks.find_worktree([str(nested)])
+        self.assertEqual(worktree, os.path.realpath(root))
 
     def test_no_run_anywhere_returns_none(self):
         other = tempfile.mkdtemp(prefix="riel-untracked-")
         self.addCleanup(shutil.rmtree, other, ignore_errors=True)
-        self.assertIsNone(self.hooks.find_worktree([str(Path(other) / "a.py")]))
+        self.assertIsNone(hooks.find_worktree([str(Path(other) / "a.py")]))
 
-    def test_a_worktree_without_a_run_is_never_gated(self):
-        """An old .riel/ledger.md with no contract is invisible to the gate."""
+    def test_a_worktree_without_runs_is_never_gated(self):
         ledger = Path(self.tmp) / ".riel" / "ledger.md"
         ledger.parent.mkdir(parents=True)
-        ledger.write_text("# Riel ledger\n\n## Goal\nold world\n", encoding="utf-8")
-        self.assertIsNone(self.hooks.find_worktree([str(Path(self.tmp) / "a.py")]))
+        ledger.write_text("# old ledger\n", encoding="utf-8")
+        self.assertIsNone(hooks.find_worktree([str(Path(self.tmp) / "a.py")]))
 
     def test_session_cwd_is_used_when_it_carries_a_run(self):
-        self.seed()
-        worktree = self.hooks.find_worktree([], session_cwd=self.tmp)
-        self.assertEqual(worktree, os.path.realpath(self.tmp))
+        root = self.make_worktree()
+        self.assertEqual(hooks.find_worktree([], session_cwd=root), os.path.realpath(root))
 
     def test_edited_files_win_over_the_session_cwd(self):
-        """A turn can edit a worktree other than the one the session sits in."""
-        other = tempfile.mkdtemp(prefix="riel-other-")
-        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
-        self.seed()
-        stub.seed(other, claims=["P9"], gates=["G9"])
-        self.run_gate("false", worktree=other, gates=("G9",), claims=("P9",))
-        worktree = self.hooks.find_worktree([str(Path(other) / "lib" / "a.ex")],
-                                            session_cwd=self.tmp)
+        mine = self.make_worktree()
+        other = self.make_worktree()
+        worktree = hooks.find_worktree(
+            [str(Path(other) / "lib" / "a.ex")], session_cwd=mine)
         self.assertEqual(worktree, os.path.realpath(other))
 
     def test_junk_inputs_never_raise(self):
         for changed, cwd in ((None, None), ([], ""), ([None, 1], None), ([""], "   ")):
             with self.subTest(changed=changed, cwd=cwd):
-                self.assertIsNone(self.hooks.find_worktree(changed, session_cwd=cwd))
+                self.assertIsNone(hooks.find_worktree(changed, session_cwd=cwd))
+
+    def test_riel_paths_are_ignored(self):
+        root = self.make_worktree()
+        state_file = str(Path(root) / ".riel" / "runs" / "demo.json")
+        self.assertIsNone(hooks.find_worktree([state_file], session_cwd=root))
 
 
 class AssessTest(GateTestCase):
-    def test_counts_claims_gates_and_the_pending_ones(self):
-        self.seed(claims=("P1", "P2"))
-        self.run_gate("false")
-        facts = self.hooks.assess(self.tmp)
+    def test_one_list_call_counts_active_pending_contracts(self):
+        root = self.make_worktree()
+        result = listing(contract(claims={"P1": "open", "P2": "open"},
+                                  gates={"G1": "pending"}))
+        with self.engine(result) as engine:
+            facts = hooks.assess(root)
+        engine.assert_called_once_with("run", "list", {}, os.path.realpath(root))
         self.assertTrue(facts["present"])
+        self.assertTrue(facts["active"])
         self.assertEqual(facts["claims"], 2)
         self.assertEqual(facts["gates"], 1)
         self.assertEqual(facts["pending_claims"], 2)
-        self.assertEqual(facts["pending_gates"], 1, "a failed gate is still pending")
-
-    def test_a_passing_gate_closes_its_claims(self):
-        self.seed()
-        self.run_gate("true")
-        facts = self.hooks.assess(self.tmp)
-        self.assertEqual(facts["pending_claims"], 0)
-        self.assertEqual(facts["pending_gates"], 0)
-
-    def test_reports_whether_the_run_is_active(self):
-        run = Path(self.tmp) / ".riel" / "runs" / "engine.md"
-        run.parent.mkdir(parents=True)
-        draft = {"format": "riel-run/v1", "status": "draft", "slug": "engine",
-                 "goal": "g", "next": None, "current_phase": None,
-                 "claims": {}, "gates": {}, "open": {}, "done": False}
-        run.write_text("# Run\n\n```riel-state\n{0}\n```\n".format(json.dumps(draft)),
-                       encoding="utf-8")
-        facts = self.hooks.assess(self.tmp)
-        self.assertTrue(facts["present"])
-        self.assertFalse(facts["active"])
-        payload = json.loads(self.hooks.tools.riel_run({"verb": "activate",
-                                                        "worktree": self.tmp}))
-        self.assertEqual(payload["exit_code"], 0, payload)
-        facts = self.hooks.assess(self.tmp)
-        self.assertTrue(facts["active"])
-
-    def test_absent_run_is_reported(self):
-        facts = self.hooks.assess(self.tmp)
-        self.assertFalse(facts["present"])
+        self.assertEqual(facts["pending_gates"], 1)
+        self.assertEqual(facts["pending_slugs"], ["demo"])
+        self.assertEqual(facts["contracts"], 1)
         self.assertIsNone(facts["error"])
 
-    def test_junk_worktree_never_raises(self):
-        for value in ("", "/dev/null", "\x00", None):
-            with self.subTest(value=value):
-                self.assertFalse(self.hooks.assess(value)["present"])
-
-    def test_the_engine_status_shape_is_consumed(self):
-        """The REAL `run status` shape: a status word + dict registers."""
-        run = Path(self.tmp) / ".riel" / "runs" / "engine.md"
-        run.parent.mkdir(parents=True)
-
-        def fence(status, claims, gates):
-            state = {"format": "riel-run/v1", "status": status, "claims": claims,
-                     "gates": gates, "evidence": {"total": 0, "counted": 0},
-                     "done": False, "next": "S2", "open": {}}
-            run.write_text("# Run\n\n```riel-state\n{}\n```\n".format(json.dumps(state)),
-                           encoding="utf-8")
-
-        fence("active", {"P1": "open"}, {"G1": "pending"})
-        facts = self.hooks.assess(self.tmp)
-        self.assertTrue(facts["active"])
-        self.assertEqual((facts["pending_claims"], facts["pending_gates"]), (1, 1))
-        fence("active", {"P1": "covered"}, {"G1": "passed"})
-        facts = self.hooks.assess(self.tmp)
+    def test_passing_gate_closes_claims_and_clears_nudge(self):
+        root = self.make_worktree()
+        result = listing(contract(claims={"P1": "covered"}, gates={"G1": "passed"}))
+        with self.engine(result):
+            facts = hooks.assess(root)
         self.assertEqual((facts["pending_claims"], facts["pending_gates"]), (0, 0))
-        fence("draft", {"P1": "open"}, {"G1": "pending"})
-        self.assertFalse(self.hooks.assess(self.tmp)["active"])
+        self.assertIsNone(hooks.nudge_message(root, facts))
 
-    def test_a_corrupt_run_never_raises(self):
-        run = Path(self.tmp) / ".riel" / "runs" / "engine.md"
-        run.parent.mkdir(parents=True)
-        run.write_text("# Run\n\n```riel-state\n{not json\n```\n", encoding="utf-8")
-        facts = self.hooks.assess(self.tmp)
-        self.assertTrue(facts["present"])
-        self.assertEqual(facts["broken_slugs"], ["engine"],
-                         "a corrupt contract is isolated in broken_slugs")
-        self.assertIsNone(facts["error"], "facts['error'] is only for a global failure")
-        self.assertIsNone(self.hooks.nudge_message(self.tmp, facts))
+    def test_draft_paused_done_terminal_and_done_active_never_count(self):
+        root = self.make_worktree()
+        result = listing(
+            contract(slug="active", claims={"P1": "open"}, gates={"G1": "pending"}),
+            contract(slug="draft", lifecycle="draft"),
+            contract(slug="paused", lifecycle="paused"),
+            contract(slug="done", lifecycle="done", done=True),
+            contract(slug="superseded", lifecycle="superseded", done=True),
+            contract(slug="abandoned", lifecycle="abandoned", done=True),
+            contract(slug="active-done", done=True),
+        )
+        with self.engine(result):
+            facts = hooks.assess(root)
+        self.assertEqual(facts["pending_gates"], 1)
+        self.assertEqual(facts["pending_claims"], 1)
+        self.assertEqual(facts["gates"], 1, "totals cover only active non-done runs")
+        self.assertEqual(facts["claims"], 1)
+        self.assertEqual(facts["pending_slugs"], ["active"])
+        self.assertEqual(facts["contracts"], 7)
+        message = hooks.nudge_message(root, facts)
+        self.assertIn("1 gate(s)", message)
+        self.assertNotIn("draft", message)
 
-    def test_a_stale_contract_surfaces_as_stale_slug_not_fatal_error(self):
-        self.seed(slug="auth", error="stale state: the definition changed since r1 — run `run rebase`")
-        facts = self.hooks.assess(self.tmp)
-        self.assertTrue(facts["present"])
+    def test_waiting_owner_silences_the_nudge(self):
+        root = self.make_worktree()
+        with self.engine(listing(contract(slug="wait", open_={"Q1": "open"}))):
+            facts = hooks.assess(root)
+        self.assertEqual(facts["waiting_owner_slugs"], ["wait"])
+        self.assertEqual(facts["pending_gates"], 0)
+        self.assertEqual(facts["pending_claims"], 0)
         self.assertTrue(facts["active"])
-        self.assertIsNone(facts["error"])
-        self.assertEqual(facts["stale_slugs"], ["auth"])
+        self.assertIsNone(hooks.nudge_message(root, facts))
+        with self.engine(listing(contract(slug="wait", open_={"Q1": "closed"}))):
+            facts = hooks.assess(root)
+        self.assertEqual(facts["waiting_owner_slugs"], [])
+        self.assertIsNotNone(hooks.nudge_message(root, facts))
 
-    def test_dirty_scope_stuck_and_focus_are_extracted(self):
-        self.seed(
-            claims=("P1",),
-            gates=("G1",),
-            dirty_since_evidence=True,
-            scope_violations=["secret/key.txt"],
-            stuck_gates={"G1": 3},
+    def test_broken_contract_is_isolated_and_does_not_abort_the_nudge(self):
+        root = self.make_worktree()
+        result = listing(
+            contract(slug="active", claims={"P1": "open", "P2": "open"},
+                     gates={"G1": "pending", "G2": "pending"}),
+            {"slug": "bad", "error": "shaping missing"},
+            "not-a-dict",
+        )
+        with self.engine(result):
+            facts = hooks.assess(root)
+        self.assertEqual(facts["broken_slugs"], ["bad"])
+        self.assertIsNone(facts["error"])
+        message = hooks.nudge_message(root, facts)
+        self.assertIsNotNone(message)
+        self.assertIn("2 gate(s)", message)
+        self.assertNotIn("bad", message)
+        self.assert_safe_message(message)
+
+    def test_global_engine_error_and_exception_are_reported_without_nudge(self):
+        root = self.make_worktree()
+        with self.engine({"ok": False, "error": "engine exploded"}):
+            facts = hooks.assess(root)
+        self.assertEqual(facts["error"], "engine exploded")
+        self.assertIsNone(hooks.nudge_message(root, facts))
+        with mock.patch.object(hooks.tools, "_call_engine",
+                               side_effect=RuntimeError("jam")):
+            facts = hooks.assess(root)
+        self.assertIn("could not read the run state", facts["error"])
+        self.assertIsNone(hooks.nudge_message(root, facts))
+
+    def test_scope_stuck_focus_and_do_not_are_extracted(self):
+        root = self.make_worktree()
+        result = listing(contract(
+            slug="run",
+            scope=["secret/key.txt"],
+            stuck={"G1": 3},
             focus={
                 "phase": "F1",
-                "deliverable": ["done"],
-                "pending_gates": [{"id": "G1", "label": "tests", "command": "pytest -q"}],
+                "pending_gates": [{"id": "G1", "label": "tests", "cmd": "pytest -q"}],
                 "open_claims": [{"id": "P1", "text": "works"}],
                 "do_not": ["never touch prod", "never skip tests"],
-                "core": ["key — value"],
             },
-        )
-        facts = self.hooks.assess(self.tmp)
-        self.assertEqual(facts["dirty_slugs"], ["run"])
+        ))
+        with self.engine(result):
+            facts = hooks.assess(root)
         self.assertEqual(facts["scope_violations"], {"run": ["secret/key.txt"]})
         self.assertEqual(facts["stuck_gates"], {"run": {"G1": 3}})
-        self.assertEqual(facts["pending_details"][0]["pending_gates"], [{"id": "G1", "command": "pytest -q"}])
+        self.assertEqual(facts["pending_details"][0]["pending_gates"],
+                         [{"id": "G1", "cmd": "pytest -q"}])
         self.assertEqual(facts["pending_details"][0]["open_claims"], ["P1"])
         self.assertEqual(facts["do_not"], ["never touch prod", "never skip tests"])
 
+    def test_absent_and_junk_worktrees_never_raise_or_call_engine(self):
+        for value in ("", "/dev/null", "\x00", None, self.tmp):
+            with self.subTest(value=value):
+                with mock.patch.object(hooks.tools, "_call_engine",
+                                       side_effect=AssertionError("engine called")):
+                    facts = hooks.assess(value)
+                self.assertFalse(facts["present"])
+                self.assertIsNone(facts["error"])
+
 
 class NudgeMessageTest(GateTestCase):
-    def test_pending_claims_and_gates_nudge(self):
-        self.seed(claims=("P1",))
-        self.run_gate("false")
-        message = self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp))
+    def facts(self, **overrides):
+        base = {
+            "present": True,
+            "active": True,
+            "claims": 1,
+            "gates": 1,
+            "pending_claims": 1,
+            "pending_gates": 1,
+            "contracts": 1,
+            "pending_slugs": ["demo"],
+            "scope_violations": {},
+            "stuck_gates": {},
+            "pending_details": [],
+            "waiting_owner_slugs": [],
+            "broken_slugs": [],
+            "do_not": [],
+            "error": None,
+        }
+        base.update(overrides)
+        return base
+
+    def test_pending_claims_and_gates_nudge_with_closure_example(self):
+        message = hooks.nudge_message(self.tmp, self.facts())
         self.assertIsNotNone(message)
         self.assertIn("1 gate(s)", message)
         self.assertIn("1 claim(s)", message)
-        self.assertIn("riel_note", message)
-        self.assertIn("command", message, "the nudge names the gate execution shape")
-
-    def test_a_verified_gate_closes_the_nudge(self):
-        self.seed()
-        self.run_gate("true")
-        self.assertIsNone(self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp)))
-
-    def test_an_inactive_run_is_not_the_gates_business(self):
-        """The gate is opt-in per ACTIVATED run: a draft is never nudged and
-        contributes no pending counts."""
-        run = Path(self.tmp) / ".riel" / "runs" / "engine.md"
-        run.parent.mkdir(parents=True)
-        draft = {"format": "riel-run/v1", "status": "draft", "slug": "engine",
-                 "goal": "g", "next": None, "current_phase": None,
-                 "claims": {"P1": "open"}, "gates": {"G1": "pending"},
-                 "open": {}, "done": False}
-        run.write_text("# Run\n\n```riel-state\n{0}\n```\n".format(json.dumps(draft)),
-                       encoding="utf-8")
-        facts = self.hooks.assess(self.tmp)
-        self.assertFalse(facts["active"])
-        self.assertEqual((facts["pending_claims"], facts["pending_gates"]), (0, 0))
-        self.assertIsNone(self.hooks.nudge_message(self.tmp, facts))
-
-    def test_message_names_the_worktree(self):
-        self.seed()
-        self.run_gate("false")
-        message = self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp))
+        self.assertIn('riel_note(gates=["G#"], run="demo")', message)
+        self.assertIn("omite `command`", message)
+        self.assertIn("`passed`", message)
         self.assertIn(self.tmp, message)
+        self.assert_safe_message(message)
 
-    def test_stale_contract_triggers_rebase_nudge(self):
-        self.seed(error="stale state: definition changed since r1 — run `run rebase`")
-        message = self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp))
-        self.assertIsNotNone(message)
-        self.assertIn("riel_run", message)
-        self.assertIn("rebase", message)
-        self.assertIn("`run`", message)
+    def test_no_pending_work_returns_none(self):
+        message = hooks.nudge_message(self.tmp, self.facts(
+            pending_claims=0, pending_gates=0, pending_slugs=[]))
+        self.assertIsNone(message)
 
-    def test_dirty_since_evidence_nudges_even_when_gates_and_claims_passed(self):
-        self.seed(claims=("P1",), gates=("G1",), dirty_since_evidence=True)
-        self.run_gate("true")
-        facts = self.hooks.assess(self.tmp)
-        self.assertEqual((facts["pending_claims"], facts["pending_gates"]), (0, 0))
-        message = self.hooks.nudge_message(self.tmp, facts)
-        self.assertIsNotNone(message)
-        self.assertIn("riel_note", message)
-        self.assertIn("`run`", message)
+    def test_inactive_or_error_facts_never_nudge(self):
+        self.assertIsNone(hooks.nudge_message(self.tmp, self.facts(active=False)))
+        self.assertIsNone(hooks.nudge_message(self.tmp, self.facts(present=False)))
+        self.assertIsNone(hooks.nudge_message(self.tmp, self.facts(error="boom")))
 
-    def test_scope_violations_nudge_names_the_offending_paths(self):
-        self.seed(claims=("P1",), gates=("G1",), scope_violations=["outside/bad.py"])
-        self.run_gate("true")
-        message = self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp))
+    def test_scope_violations_name_paths_and_never_ask_for_revert_of_others(self):
+        message = hooks.nudge_message(self.tmp, self.facts(
+            scope_violations={"demo": ["outside/bad.py"]}))
         self.assertIsNotNone(message)
         self.assertIn("outside/bad.py", message)
-        self.assertIn("rebase", message)
+        self.assertIn("NO reviertas trabajo ajeno", message)
+        self.assertIn("atribuye primero", message)
+        self.assertIn("baseline", message)
+        self.assertIn('riel_run(verb="update")', message)
+        self.assert_safe_message(message)
 
-    def test_focus_details_stuck_and_do_not_appear_in_nudge(self):
-        self.seed(
-            claims=("P1",),
-            gates=("G1",),
-            stuck_gates={"G1": 3},
-            focus={
-                "phase": "F1",
-                "deliverable": [],
-                "pending_gates": [{"id": "G1", "label": "unit", "command": "make test"}],
-                "open_claims": [{"id": "P1", "text": "passes"}],
-                "do_not": ["never delete logs"],
-                "core": [],
-            },
+    def test_details_stuck_and_do_not_appear_in_nudge(self):
+        facts = self.facts(
+            pending_details=[{
+                "slug": "demo",
+                "pending_gates": [{"id": "G1", "cmd": "make test"}],
+                "open_claims": ["P1"],
+            }],
+            stuck_gates={"demo": {"G1": 3}},
+            do_not=["never delete logs"],
         )
-        self.run_gate("false")
-        message = self.hooks.nudge_message(self.tmp, self.hooks.assess(self.tmp))
-        self.assertIsNotNone(message)
+        message = hooks.nudge_message(self.tmp, facts)
         self.assertIn("G1", message)
         self.assertIn("make test", message)
         self.assertIn("P1", message)
         self.assertIn("DO NOT: never delete logs", message)
         self.assertIn("3 fallos", message)
+        self.assert_safe_message(message)
+
+    def test_multiple_pending_runs_name_the_selector(self):
+        facts = self.facts(
+            pending_slugs=["alpha", "beta"], pending_gates=2, pending_claims=0)
+        message = hooks.nudge_message(self.tmp, facts)
+        self.assertIn('run="alpha"', message)
+        self.assertIn("`beta`", message)
+        self.assert_safe_message(message)
 
 
 class PreVerifyCallbackTest(GateTestCase):
-    """The registered callback: the contract Hermes' hook dispatcher relies on."""
-
     def setUp(self):
         super().setUp()
-        self.hooks.SETTINGS.update({"enabled": True, "attempts": 1})
+        self.root = self.make_worktree()
+        self.other = tempfile.mkdtemp(prefix="riel-gate-other-")
+        self.addCleanup(shutil.rmtree, self.other, ignore_errors=True)
 
     def paths(self):
-        return [str(Path(self.tmp) / "lib" / "a.ex")]
+        return [str(Path(self.root) / "lib" / "a.ex")]
 
     def test_continues_the_turn_while_the_active_run_has_pending_work(self):
-        self.seed()
-        self.run_gate("false")
-        result = self.hooks.pre_verify(
-            session_id="s1",
-            platform="desktop",
-            model="m",
-            coding=True,
-            attempt=0,
-            final_response="listo",
-            changed_paths=self.paths(),
-        )
+        with self.engine(listing(contract())):
+            result = hooks.pre_verify(
+                session_id="s1", platform="desktop", model="m", coding=True,
+                attempt=0, final_response="listo", changed_paths=self.paths())
         self.assertEqual(result["action"], "continue")
-        self.assertIn(os.path.realpath(self.tmp), result["message"])
+        self.assertIn(os.path.realpath(self.root), result["message"])
+        self.assert_safe_message(result["message"])
 
-    def test_allows_the_turn_to_close_once_the_gates_pass(self):
-        self.seed()
-        self.run_gate("true")
-        self.assertIsNone(self.hooks.pre_verify(attempt=0, changed_paths=self.paths()))
+    def test_allows_the_turn_to_close_once_gates_and_claims_pass(self):
+        with self.engine(listing(contract(claims={"P1": "covered"},
+                                          gates={"G1": "passed"}))):
+            self.assertIsNone(hooks.pre_verify(attempt=0, changed_paths=self.paths()))
 
-    def test_self_throttles_after_the_configured_attempts(self):
-        self.seed()
-        self.run_gate("false")
-        self.assertIsNotNone(self.hooks.pre_verify(attempt=0, changed_paths=self.paths()))
-        self.assertIsNone(self.hooks.pre_verify(attempt=1, changed_paths=self.paths()))
+    def test_self_throttles_and_reads_attempts_per_call(self):
+        with self.engine(listing(contract())):
+            self.assertIsNotNone(hooks.pre_verify(attempt=0, changed_paths=self.paths()))
+            self.assertIsNone(hooks.pre_verify(attempt=1, changed_paths=self.paths()))
+            self.live["gate_attempts"] = 2
+            self.assertIsNotNone(hooks.pre_verify(attempt=1, changed_paths=self.paths()))
 
-    def test_respects_the_gate_setting(self):
-        self.seed()
-        self.run_gate("false")
-        self.hooks.SETTINGS["enabled"] = False
-        self.addCleanup(self.hooks.SETTINGS.update, {"enabled": True})
-        self.assertIsNone(self.hooks.pre_verify(attempt=0, changed_paths=self.paths()))
+    def test_respects_the_gate_and_tools_switches(self):
+        with self.engine(listing(contract())):
+            self.live["gate"] = False
+            self.assertIsNone(hooks.pre_verify(attempt=0, changed_paths=self.paths()))
+            self.live["gate"] = True
+            self.live["tools"] = False
+            self.assertIsNone(hooks.pre_verify(attempt=0, changed_paths=self.paths()))
 
     def test_untracked_worktree_is_never_gated(self):
-        other = tempfile.mkdtemp(prefix="riel-untracked-")
-        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
-        self.assertIsNone(self.hooks.pre_verify(attempt=0, changed_paths=[str(Path(other) / "a.py")]))
+        with mock.patch.object(hooks.tools, "_call_engine",
+                               side_effect=AssertionError("engine called")):
+            result = hooks.pre_verify(
+                attempt=0, changed_paths=[str(Path(self.other) / "a.py")])
+        self.assertIsNone(result)
 
     def test_no_changed_paths_and_no_session_record_declines(self):
-        self.seed()
-        self.assertIsNone(self.hooks.pre_verify(attempt=0, changed_paths=[]))
+        with mock.patch.object(hooks, "_session_cwd", return_value=None), \
+                self.engine(listing(contract())):
+            self.assertIsNone(hooks.pre_verify(attempt=0, changed_paths=[]))
 
-    def test_unknown_payload_fields_are_tolerated(self):
-        """Hermes adds hook payload fields over time; registration must not break."""
-        self.seed()
-        self.run_gate("false")
-        result = self.hooks.pre_verify(
-            attempt=0,
-            changed_paths=self.paths(),
-            something_new_in_a_later_release={"a": 1},
-            coding=False,
-        )
+    def test_riel_only_changes_never_trigger_the_gate(self):
+        state_file = str(Path(self.root) / ".riel" / "runs" / "demo.json")
+        with mock.patch.object(hooks, "_session_cwd", return_value=self.root), \
+                mock.patch.object(hooks.tools, "_call_engine",
+                                  side_effect=AssertionError("engine called")):
+            self.assertIsNone(hooks.pre_verify(attempt=0, changed_paths=[state_file]))
+
+    def test_non_riel_change_elsewhere_does_not_fall_back_to_session_cwd(self):
+        changed = [str(Path(self.other) / "src" / "a.py")]
+        self.assertIsNone(hooks.find_worktree(changed, session_cwd=self.root))
+        with mock.patch.object(hooks, "_session_cwd", return_value=self.root), \
+                mock.patch.object(hooks.tools, "_call_engine",
+                                  side_effect=AssertionError("engine called")):
+            self.assertIsNone(hooks.pre_verify(attempt=0, changed_paths=changed))
+
+    def test_code_change_in_the_worktree_nudges(self):
+        with self.engine(listing(contract())):
+            result = hooks.pre_verify(attempt=0, changed_paths=self.paths())
         self.assertEqual(result["action"], "continue")
 
-    def test_an_old_ledger_never_gates_the_turn(self):
-        ledger = Path(self.tmp) / ".riel" / "ledger.md"
-        ledger.parent.mkdir(parents=True)
-        ledger.write_text("# Riel ledger\n", encoding="utf-8")
-        self.assertIsNone(self.hooks.pre_verify(attempt=0, changed_paths=self.paths()))
+    def test_draft_only_worktree_never_nudges(self):
+        draft_root = self.make_worktree()
+        with self.engine(listing(contract(slug="draft", lifecycle="draft"))):
+            result = hooks.pre_verify(
+                attempt=0, changed_paths=[str(Path(draft_root) / "lib" / "a.ex")])
+        self.assertIsNone(result)
+
+    def test_unknown_payload_fields_are_tolerated(self):
+        with self.engine(listing(contract())):
+            result = hooks.pre_verify(
+                attempt=0, changed_paths=self.paths(),
+                something_new_in_a_later_release={"a": 1}, coding=False)
+        self.assertEqual(result["action"], "continue")
 
 
 if __name__ == "__main__":

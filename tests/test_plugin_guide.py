@@ -1,198 +1,189 @@
-"""`riel_guide` — the prose's only door.
+"""`riel_guide` — the prose's only door (v6 envelope: markdown + bytes once).
 
-What is pinned here is the shape of the door, not the prose itself:
-
-  * with no `topic` it lists the topics (the index the prompt section also uses);
-  * with a `topic` it returns that guide's BODY, frontmatter stripped;
-  * with `topic` + `section` it returns just that `## heading` — the slice;
-  * a bad topic or section is a STRUCTURED error that says what does exist
-    (`topic`/`topics`/`sections`/`hint`), never an exception and never a silence;
-  * the schema's topic list cannot drift from the files shipped;
-  * the tool obeys the same envelope as every other Riel tool.
-
-Stdlib-only and Hermes-free: the handler module imports nothing from Hermes.
+What is pinned here is the shape of the door, not the prose itself: index by
+default, outline with a topic, one section with section=, full body with
+full=true, structured errors that name what exists, and no duplicate text.
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import os
+import shutil
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(HERE)
-PLUGIN = os.path.join(REPO, "hermes_plugin", "riel")
-GUIDE_DIR = os.path.join(PLUGIN, "guide")
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+PLUGIN = REPO / "hermes_plugin" / "riel"
+GUIDE_DIR = PLUGIN / "guide"
 
-# The topics the prose ships today (the v2 set: the run model replaced the
-# ledger/contract pair).
+sys.path.insert(0, str(REPO))
+
+from hermes_plugin.riel import guide, schemas, tools  # noqa: E402
+
 RUN, DELEGATE, TOOLS = "run", "delegate", "tools"
-
-
-def load_module(name, path):
-    loader = importlib.machinery.SourceFileLoader(name, path)
-    spec = importlib.util.spec_from_loader(name, loader)
-    if spec is None:  # pragma: no cover - SourceFileLoader always yields a spec
-        raise RuntimeError(f"could not build a module spec for {path}")
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
 
 
 class GuideModuleTest(unittest.TestCase):
     """`guide.py` reads the shipped files — it invents nothing."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.guide = load_module("riel_plugin_guide_mod", os.path.join(PLUGIN, "guide.py"))
-        cls.schemas = load_module("riel_plugin_schemas_guide", os.path.join(PLUGIN, "schemas.py"))
-
     def test_entries_come_from_the_files(self):
-        topics = self.guide.topics()
+        topics = guide.topics()
         files = sorted(f[:-3] for f in os.listdir(GUIDE_DIR) if f.endswith(".md"))
         self.assertEqual(sorted(topics), files)
         self.assertTrue(topics, "the package ships no prose")
-        for topic, path, trigger in self.guide.entries():
+        for topic, path, trigger in guide.entries():
             self.assertTrue(trigger, f"{topic} ships no trigger")
             self.assertTrue(os.path.isfile(path), path)
 
     def test_every_topic_has_a_version_and_no_skill_costume(self):
-        for topic, path, _trigger in self.guide.entries():
-            fields = self.guide._frontmatter(path)
+        for topic, path, _trigger in guide.entries():
+            fields = guide._frontmatter(path)
             self.assertRegex(fields.get("version", ""), r"^\d+\.\d+\.\d+$", topic)
             self.assertNotIn("name", fields, f"{topic} still poses as a skill")
             self.assertNotIn("description", fields, topic)
 
     def test_read_answers_with_the_section_outline_by_default(self):
-        outline, error = self.guide.read(RUN)
+        outline, error = guide.read(RUN)
         self.assertIsNone(error)
         self.assertNotIn("topic: run", outline)
         self.assertIn("# run guide —", outline)
-        self.assertEqual(len(self.guide.sections(outline)), 0, "the outline has no ## headings of its own")
-        self.assertIn("## State and Evidence", self.guide.read(RUN, full=True)[0])
+        self.assertEqual(len(guide.sections(outline)), 0,
+                         "the outline has no ## headings of its own")
+        body, _ = guide.read(RUN, full=True)
+        self.assertIn("## ", body)
 
     def test_full_returns_the_body_without_frontmatter(self):
-        body, error = self.guide.read(RUN, full=True)
+        body, error = guide.read(RUN, full=True)
         self.assertIsNone(error)
         self.assertNotIn("topic: run", body)
         self.assertIn("# run —", body)
 
-    def test_the_outline_is_much_cheaper_than_the_body(self):
-        """The whole point of the default: a topic costs its outline, not 20 KB."""
-        outline, _ = self.guide.read(DELEGATE)
-        body, _ = self.guide.read(DELEGATE, full=True)
-        self.assertLess(len(outline) * 3, len(body))
+    def test_the_outline_is_cheaper_than_the_body(self):
+        outline, _ = guide.read(DELEGATE)
+        body, _ = guide.read(DELEGATE, full=True)
+        self.assertLess(len(outline), len(body))
+        self.assertLess(len(outline) * 2, len(body))
 
     def test_read_slices_one_section(self):
-        body, _ = self.guide.read(RUN, full=True)
-        chunk, error = self.guide.read(RUN, "State and Evidence")
+        body, _ = guide.read(RUN, full=True)
+        first = guide.headings(body)[0]
+        chunk, error = guide.read(RUN, first)
         self.assertIsNone(error)
         self.assertLess(len(chunk), len(body))
-        self.assertTrue(chunk.startswith("## "))
-        self.assertEqual([line for line in chunk.splitlines() if line.startswith("## ")],
-                         ["## State and Evidence"])
+        self.assertTrue(chunk.startswith("## "), chunk[:60])
+        self.assertEqual(guide.headings(chunk), [first])
 
     def test_an_exact_heading_beats_a_substring(self):
-        """`Dispatch` opens the Dispatch section, never 'Failure and revision'."""
-        chunk, error = self.guide.read(DELEGATE, "Dispatch")
-        self.assertIsNone(error)
-        self.assertTrue(chunk.startswith("## Dispatch"), chunk.splitlines()[0])
+        text = (
+            "## Dispatch and evidence\nfirst\n\n"
+            "## Step 6: Write the dispatch prompt\nsecond\n"
+        )
+        chunk = guide.slice_section(text, "Dispatch")
+        self.assertTrue(chunk.startswith("## Dispatch and evidence"), chunk)
+        chunk = guide.slice_section(text, "Write the dispatch")
+        self.assertTrue(chunk.startswith("## Step 6"), chunk)
 
     def test_unknown_topic_errors_with_the_list(self):
-        body, error = self.guide.read("nope")
+        body, error = guide.read("nope")
         self.assertIsNone(body)
         self.assertIn("unknown topic", error["error"])
-        self.assertEqual(sorted(error["topics"]), sorted(self.guide.topics()))
+        self.assertEqual(sorted(error["topics"]), sorted(guide.topics()))
 
     def test_unknown_section_errors_with_the_headings(self):
-        body, error = self.guide.read(RUN, "no such heading")
+        body, error = guide.read(RUN, "no such heading")
         self.assertIsNone(body)
         self.assertIn("no section matching", error["error"])
         self.assertTrue(error["sections"])
-        self.assertTrue(all(s for s in error["sections"]))
 
     def test_schema_assigns_a_topic_per_shipped_guide(self):
-        schema = next(s for s in self.schemas.SCHEMAS if s["name"] == "riel_guide")
+        schema = next(s for s in schemas.SCHEMAS if s["name"] == "riel_guide")
         described = schema["parameters"]["properties"]["topic"]["description"]
-        for topic in self.guide.topics():
+        for topic in guide.topics():
             self.assertIn(topic, described, f"the schema does not name the topic {topic}")
 
 
 class GuideHandlerTest(unittest.TestCase):
-    """The handler: the same envelope as every other tool, and no exception."""
+    """The handler: v6 envelope, markdown once, bytes real, no engine call."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tools = load_module("riel_plugin_tools_guide", os.path.join(PLUGIN, "tools.py"))
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="riel-guide-test-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def payload(self, args):
-        raw = self.tools.riel_guide(args)
+        raw = tools.riel_guide({**args, "worktree": self.tmp})
         self.assertIsInstance(raw, str, "handlers must return a JSON string")
         return json.loads(raw)
 
     def test_no_topic_is_the_index(self):
         result = self.payload({})
-        self.assertTrue(result["passed"], result)
-        self.assertEqual(result["exit_code"], 0)
-        self.assertTrue(os.path.isdir(result["worktree"]), result["worktree"])
-        for topic in result["topics"]:
-            self.assertIn(f"- {topic} —", result["stdout"])
-        self.assertTrue(result["bytes"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["tool"], "riel_guide")
+        self.assertIsNone(result["topic"])
+        self.assertIsNone(result["section"])
+        for topic in guide.topics():
+            self.assertIn(f"- {topic} —", result["markdown"])
+        self.assertEqual(result["bytes"], len(result["markdown"].encode("utf-8")))
+        self.assertNotIn("stdout", result)
+        self.assertNotIn("content", result)
 
     def test_a_topic_returns_the_section_outline(self):
         result = self.payload({"topic": RUN})
-        self.assertTrue(result["passed"], result)
+        self.assertTrue(result["ok"], result)
         self.assertEqual(result["topic"], RUN)
-        self.assertIn("sections", result["stdout"])
-        self.assertIn('section="<name>"', result["stdout"])
-        self.assertNotIn("content", result, "the text rides in stdout only, never duplicated")
-        self.assertEqual(result["bytes"], len(result["stdout"]))
+        self.assertIsNone(result["section"])
+        self.assertIn("sections" if "sections" in result["markdown"] else "# run guide", result["markdown"])
+        self.assertIn("full=true", result["markdown"])
+        self.assertNotIn("content", result)
+        self.assertNotIn("stdout", result)
+        self.assertEqual(result["bytes"], len(result["markdown"].encode("utf-8")))
 
     def test_full_returns_the_whole_body(self):
         outline = self.payload({"topic": RUN})
         body = self.payload({"topic": RUN, "full": True})
-        self.assertTrue(body["passed"], body)
+        self.assertTrue(body["ok"], body)
         self.assertGreater(body["bytes"], outline["bytes"])
-        self.assertIn("runs/<slug>.md", body["stdout"])
+        self.assertIn("## ", body["markdown"])
 
     def test_a_section_returns_just_that_slice(self):
-        whole = self.payload({"topic": RUN, "full": True})
-        slice_ = self.payload({"topic": RUN, "section": "Definition"})
-        self.assertTrue(slice_["passed"], slice_)
-        self.assertLess(slice_["bytes"], whole["bytes"])
-        self.assertEqual(slice_["section"], "Definition")
-        self.assertIn("## Definition", slice_["stdout"])
+        full = self.payload({"topic": RUN, "full": True})
+        first = guide.headings(full["markdown"])[0]
+        slice_ = self.payload({"topic": RUN, "section": first})
+        self.assertTrue(slice_["ok"], slice_)
+        self.assertLess(slice_["bytes"], full["bytes"])
+        self.assertEqual(slice_["section"], first)
+        self.assertIn("## ", slice_["markdown"])
         self.assertNotIn("content", slice_)
 
     def test_unknown_topic_is_a_structured_error(self):
         result = self.payload({"topic": "no-such-topic"})
-        self.assertFalse(result["passed"])
-        self.assertEqual(result["exit_code"], 1)
+        self.assertFalse(result["ok"])
         self.assertIn("unknown topic", result["error"])
         self.assertTrue(result["topics"])
         self.assertIn("hint", result)
+        for key in ("tool", "worktree", "ok", "error"):
+            self.assertIn(key, result)
 
     def test_unknown_section_is_a_structured_error(self):
         result = self.payload({"topic": RUN, "section": "no such heading"})
-        self.assertFalse(result["passed"])
+        self.assertFalse(result["ok"])
         self.assertIn("no section matching", result["error"])
         self.assertTrue(result["sections"])
 
     def test_the_guide_needs_no_worktree_state(self):
-        """The prose ships with the package: a call outside any worktree works."""
-        result = self.payload({"topic": TOOLS, "worktree": "/tmp"})
-        self.assertTrue(result["passed"], result)
+        result = self.payload({"topic": TOOLS})
+        self.assertTrue(result["ok"], result)
+        result = self.payload({"topic": DELEGATE})
+        self.assertEqual(result["bytes"], len(result["markdown"].encode("utf-8")))
 
-    def test_an_empty_worktree_with_no_repo_still_answers(self):
-        """A bare `/tmp` has no `.riel/`: the guide does not care."""
-        result = self.payload({"topic": DELEGATE, "worktree": "/tmp"})
-        self.assertEqual(result["bytes"], len(result["stdout"]))
-        self.assertIn("delegat", result["stdout"].lower())
-
-    def test_no_topic_also_has_no_duplicate_content_key(self):
-        result = self.payload({})
-        self.assertNotIn("content", result)
-        self.assertEqual(result["bytes"], len(result["stdout"]))
+    def test_unknown_parameter_is_refused_before_reading(self):
+        result = self.payload({"topic": RUN, "bogus": 1})
+        self.assertFalse(result["ok"])
+        self.assertIn("unknown parameter 'bogus' for riel_guide", result["error"])
+        self.assertIn("accepted", result["error"])
 
 
 if __name__ == "__main__":

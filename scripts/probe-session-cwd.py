@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Riel's live Hermes discovery, registry and pre_verify dispatch.
+"""Exercise Riel's live Hermes discovery, registry and pre_verify dispatch (v6).
 
 Use the interpreter Hermes itself uses. HERMES_AGENT_ROOT can point at a managed
 agent tree when the ordinary import is unavailable. Temporary plugin/session
@@ -8,7 +8,6 @@ homes and run fixtures are created and removed by this process.
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -45,14 +44,25 @@ def dispatch(tool, args, task_id):
     return json.loads(raw if isinstance(raw, str) else json.dumps(raw))
 
 
-def draft(objective):
-    proc = subprocess.run(
-        [sys.executable, str(ENGINE), "run", "new"],
-        capture_output=True, text=True, check=True,
-    )
-    return proc.stdout.replace("{{title}}", "live probe").replace(
-        "{{objective}}", objective).replace("{{claim}}", "a real command ran").replace(
-        "{{anchor}}", "§Graph")
+def run_spec(name):
+    return {
+        "objective": f"The run for {name} stays isolated.",
+        "title": "live probe",
+        "deliverable": "An isolated run.",
+        "constraints": ["stay inside the session worktree"],
+        "phases": [{
+            "id": "F1",
+            "title": "probe",
+            "steps": ["create the contract", "record a note"],
+            "claims": [{"id": "P1", "text": "a real command ran"}],
+            "gates": [{
+                "id": "G1",
+                "label": "probe gate",
+                "cmd": "true",
+                "proves": ["P1"],
+            }],
+        }],
+    }
 
 
 def main():
@@ -60,9 +70,7 @@ def main():
     home = temp / "home"
     sessions = [temp / "a", temp / "b"]
     for worktree in sessions:
-        (worktree / ".riel").mkdir(parents=True)
-        (worktree / ".riel" / "run.md").write_text(
-            draft(f"The run for {worktree.name} stays isolated."), encoding="utf-8")
+        worktree.mkdir(parents=True)
     try:
         os.environ["HERMES_HOME"] = str(home)
         plugin_root = home / "plugins"
@@ -76,23 +84,31 @@ def main():
         assert loaded is not None and not loaded.error, getattr(loaded, "error", "missing")
         assert loaded.tools_registered == [
             "riel_guide", "riel_project", "riel_shape", "riel_run", "riel_note",
-            "riel_clean", "riel_check"]
+            "riel_clean"]
         print(f"registered: {loaded.tools_registered}")
 
         for task, worktree in zip(("probe-a", "probe-b"), sessions):
             record_session_cwd(task, str(worktree))
-            activated = dispatch("riel_run", {"verb": "activate"}, task)
-            assert activated["passed"], activated
-            assert activated["worktree"] == str(worktree)
-            noted = dispatch("riel_note", {"core": f"session {worktree.name} — only here"}, task)
-            assert noted["passed"], noted
-            status = dispatch("riel_run", {"verb": "status"}, task)
-            assert status["passed"], status
-            assert json.loads(status["stdout"])["status"] == "active"
-        bodies = [(root / ".riel" / "run.md").read_text() for root in sessions]
-        assert "session a — only here" in bodies[0]
-        assert "session b — only here" not in bodies[0]
-        assert "session b — only here" in bodies[1]
+            created = dispatch("riel_run", {
+                "verb": "create", "slug": "probe", "spec": run_spec(worktree.name),
+            }, task)
+            assert created["ok"], created
+            assert created["worktree"] == str(worktree)
+            noted = dispatch("riel_note", {
+                "slug": "probe",
+                "text": f"session {worktree.name} — only here",
+            }, task)
+            assert noted["ok"], noted
+            status = dispatch("riel_run", {
+                "verb": "status", "slug": "probe",
+            }, task)
+            assert status["ok"], status
+            assert status["contract"]["lifecycle"] == "active"
+        bodies = [json.loads((root / ".riel" / "runs" / "probe.json").read_text())
+                  for root in sessions]
+        assert "session a — only here" in json.dumps(bodies[0])
+        assert "session b — only here" not in json.dumps(bodies[0])
+        assert "session b — only here" in json.dumps(bodies[1])
         print("session cwd: isolated registry dispatch passed")
 
         gate_probe = sessions[0]
@@ -100,14 +116,13 @@ def main():
                    "changed_paths": [str(gate_probe / "sample.py")]}
         assert get_pre_verify_continue_message(attempt=0, **payload)
         result = dispatch("riel_note", {
-            "gates": ["G1"], "claims": ["P1"], "command": "true",
-            "covering": "a real registry-invoked gate", "worktree": str(gate_probe),
+            "gates": ["G1"], "slug": "probe", "worktree": str(gate_probe),
         }, "probe-a")
-        assert result["passed"], result
+        assert result["ok"] and result["passed"], result
         assert get_pre_verify_continue_message(attempt=0, **payload) is None
         rejected = dispatch("riel_run", {"verb": "fictional",
                                         "worktree": str(gate_probe)}, "probe-a")
-        assert rejected["exit_code"] == 1
+        assert rejected["ok"] is False, rejected
         print("pre_verify: pending nudge, executed gate and completion passed")
     finally:
         shutil.rmtree(temp, ignore_errors=True)

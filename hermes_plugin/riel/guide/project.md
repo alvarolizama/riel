@@ -1,92 +1,47 @@
 ---
 topic: project
-trigger: "Use when a project is several questions: .riel/project.md orders the shapings, and each shaping runs once and delivers one PR."
-version: 1.3.0
+trigger: "Use when a project is several questions: .riel/project.json orders shaping nodes and derives node states from the linked runs that prove them."
+version: 6.0.0
 ---
-# project — The order of the questions
+# project — Ordering several questions
 
-A project is a set of shapings and the order in which they get answered. It is
-not another execution engine: it holds no gates, no commands and no evidence of
-its own. `.riel/project.md` is optional — a single question needs only its
-shaping and its run.
+A project is an ordered set of shaping nodes and the runs that prove them. It holds no gates, commands or evidence of its own.
 
-## Format
+## Format and views
 
-`riel-project/v1`: the title `# Project: <name>`, the marker
-`<!-- riel-project/v1 -->`, then `## Objective` (one sentence: what the whole
-project produces) and `## Graph` (the shapings and their dependencies). Every
-node is ONE shaping; its label is the shaping's path (worktree-relative or a
-bare filename), its uid or its slug:
+The canonical project file is `.riel/project.json` with `format: "riel-project/v2"`, written only by the engine, plus `.riel/project.md`, a generated human view regenerated on every write. Do not edit the view by hand; use `riel_project(verb="update")`.
 
-    ## Graph
-    - S1: .riel/shapings/storage.md
-    - S2: .riel/shapings/api.md
+The JSON holds `title`, `nodes`, `results`, `created_at` and `updated_at`. Each node has `id`, `title`, `question` (which defaults to the title), optional `shaping` (a shaping slug that must exist), `depends_on` (a list of node ids) and optional `run` (an explicit run slug to bind). `results` is the engine's persistent record of closed nodes, shaped as an object per node id with `run`, `outcome` (`done` or `superseded`), `by` (successor slug or null) and `at` (epoch). It is what keeps a finished node closed after its run is archived or superseded.
 
-The list register chains linearly. Use mermaid when tracks branch or run in
-parallel (node ids `S1`, `S2`, …):
+A project is optional: a single question needs only its shaping and its run. A project orders shapings; it is not another execution engine.
 
-```mermaid
-flowchart TD
-  S1["shapings/storage.md"] --> S2["shapings/api.md"]
-  S1 --> S3["shapings/cli.md"]
+## Creating a project in one call
+
+`riel_project(verb="create", spec={...})` validates and writes `.riel/project.json` plus its `.md` view in one call. `nodes` is required and non-empty; `title` is optional. Node ids are auto-assigned `S1..Sn` when omitted and must be unique. `depends_on` must name existing nodes and stay acyclic. Any `shaping` slug must already exist in `.riel/shapings/`, otherwise the call fails. `force: true` overwrites an existing `project.json`, which is refused without it.
+
+```json
+{
+  "verb": "create",
+  "spec": {
+    "title": "Multi-tenant rollout",
+    "nodes": [
+      {"id": "S1", "title": "Schema", "question": "How is tenant ownership stored?", "depends_on": []},
+      {"id": "S2", "title": "Queries", "question": "Where does tenant filtering live?", "depends_on": ["S1"]}
+    ]
+  }
+}
 ```
 
-Questions are never copied here: they live in each shaping's `## Question`, and
-`project status` reads them from there.
+`riel_project(verb="update", ...)` accepts `title`, `nodes` or a full `spec` object with those keys, and writes the merged project. `riel_project(verb="validate")` returns `valid`, `issues` and `warnings` for a supplied `spec` or the stored project. A full reference ships as `templates/project.spec.json`.
 
-## What validation enforces
+## Status, node states and linking
 
-`project validate [FILE]` (default `.riel/project.md`) refuses: missing marker,
-a title that is not `# Project: <name>`, an empty Objective, leftover
-`{{placeholder}}` text, no graph, a node id outside `S#`, a node that resolves
-to no file in `.riel/shapings/`, a referenced shaping that fails `shape
-validate` (including its `— source:` file/line/symbol checks against the
-worktree, reported against the node), the same shaping bound by two nodes,
-an edge naming an unknown node, and a cycle.
+`riel_project(verb="status")` returns `project` with `title`, `done`, `next`, `nodes`, `path` and `view`. If no `project.json` exists it returns `ok: false`. Each node in the answer carries `id`, `title`, `question`, `shaping`, `depends_on`, `status`, the linked run slug or null, and `done`.
 
-`project status [FILE]` re-runs that same validation. If any shaping or the
-project is invalid it prints `INVALID project` with the issues and exits 1
-instead of inventing progress; fix the shaping (or re-anchor its `— source:`
-lines) and run it again. A valid project prints one JSON object.
+A node links to runs whose `shaping.slug` equals the node's `shaping`; a node with an explicit `run` slug also links that run. Node status is derived in this order: `done` when `results` records `outcome: "done"` or a linked run is done; a `superseded` result whose successor resolves to done also counts as done; `active` when a linked run is active or paused; `blocked` when any predecessor node is not done; otherwise `pending`. The project `done` is true when every node is done, and `next` is the first `pending` node in topological order (or `done` or `blocked` when none applies). Questions live on the shaping or node, never copied into the project file.
 
-## Progress is derived, never written
+## Results, archive and update
 
-Progress comes from the contracts' own evidence, never from a declaration.
-Contracts are matched to a node by their `### Shaping` declaration (path or
-uid), not by filename. Node status precedence:
+`project.json` results are written by the engine whenever a linked run reaches `done` or `superseded`, and before a run is archived. Archiving a finished run therefore never reopens its node: the proof moved to `.riel/archive/` but the outcome persists in `results`. `supersede` with `by` records the successor slug there too, so traceability survives after the old run is archived.
 
-- `done` — a contract bound to that shaping has `done: true`;
-- `active` — a bound contract is activated and not done;
-- `blocked` — any predecessor node is not done;
-- `pending` — otherwise (all predecessors done, no live contract).
-
-`order` is the dependency order (Kahn, authored order breaking ties). `next` is
-the first `pending` node in that order; every `pending` node is ready to start.
-`done` is true when every node is done. Each node reports shaping path, uid,
-slug, question, status, the proving run file and its revision. Deleting a
-contract reopens its node — the proof was the file. Contracts are never pruned.
-
-## Executing a project
-
-A node with no live contract starts by authoring `.riel/runs/<slug>.md` with
-`### Shaping` pointing at that shaping. For real parallel tracks use **separate
-`git worktree`s** per track: one `.riel/` and isolated build/status per track.
-Several contracts in one worktree remain supported but share compilation, git
-status, scope baselines and the state lock. `run=<slug>` selects a contract when
-several exist and is optional with one match; `run list` accepts `run` as an
-optional filter too.
-
-1. `project status` names `next`; independent `pending` nodes may start
-   together.
-2. Write the contract declaring that shaping, `run validate`, `run activate`.
-3. Work the phase DAG and record gates with `note`.
-4. When the contract's evidence makes it `done`, the node is `done`; nothing
-   moves and nothing prunes.
-5. Repeat until every node is done. One shaping is still one PR.
-
-## Authoring outside Riel
-
-Riel explains this format and validates it; it never writes the file.
-`riel_project(verb="new")` prints the skeleton (with `params` for placeholder
-values) — a project system, an MCP server, an API or a copy-paste writes the
-bytes, then `project validate` decides whether the graph is well formed.
+If `riel_run(verb="update")` reopens a run by changing a gate command, the linked active node can reflect active work again; results are removed only for the specific run that an update reopened. `riel_project(verb="validate")` checks structure, unique ids, acyclic `depends_on`, and that every named shaping exists. `update` and `create` run the same checks before writing, so a broken project or missing shaping is refused rather than stored.

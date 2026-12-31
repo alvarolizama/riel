@@ -1,13 +1,10 @@
-"""The `riel` prompt section and the name mapping — the discovery surface.
+"""The `riel` prompt section — static, six-tool door, fail-open switches.
 
-Stdlib-only and Hermes-free on purpose: the section is loaded from the repo
-package and the only Hermes touch (`hermes_cli.config.load_config_readonly`)
-is faked, so these tests exercise the render the way a session build does —
-including the budget, the fail-open switches and the operator's note.
-
-The section is STATIC (Hermes freezes the system prompt snapshot once per
-session): these tests pin that `render` carries no volatile worktree state and
-never touches the engine or `dashboard/ledger_status`.
+Stdlib-only and Hermes-free: `hermes_cli.config.load_config_readonly` is faked
+so these tests exercise the render the way a session build does — including
+the budget, the fail-open switches and the operator's note. The section is
+STATIC (Hermes freezes the system prompt once per session): it carries no
+volatile worktree state and never calls the engine or ledger_status.
 """
 
 import os
@@ -27,7 +24,6 @@ from hermes_plugin.riel import section  # noqa: E402
 
 
 def fake_hermes_config(settings=None):
-    """Install a fake `hermes_cli.config` returning *settings* for this plugin."""
     module = types.ModuleType("hermes_cli.config")
     payload = {"plugins": {"entries": {"riel": {"settings": settings or {}}}}}
     setattr(module, "load_config_readonly", lambda: payload)
@@ -49,26 +45,30 @@ class SectionTest(unittest.TestCase):
     def block(self, session_info=None):
         return section.render(session_info or {"cwd": self.tmp})
 
-    # -- the index ---------------------------------------------------------
-
-    def test_names_the_one_door_and_the_seven_tools(self):
+    def test_names_the_one_door_and_the_six_tools(self):
         block = self.block()
         self.assertIn("riel_guide()", block)
         self.assertIn("everything Riel does is a tool", block)
         for tool in ("riel_guide", "riel_project", "riel_shape", "riel_run",
-                     "riel_note", "riel_clean", "riel_check"):
+                     "riel_note", "riel_clean"):
             self.assertIn(tool, block, block)
-        self.assertNotIn("riel_todo", block, "the run owns the checks now")
+        self.assertNotIn("riel_check", block)
+        self.assertNotIn("check", block.lower())
+        self.assertNotIn("riel_todo", block)
         self.assertNotIn("skill_view", block)
-        self.assertNotIn("riel_plan", block, "the old plan tool is gone")
-        self.assertNotIn("riel_seam", block, "the old seam tool is gone")
-        self.assertNotIn("riel:", block)
+        self.assertNotIn("riel_plan", block)
+        self.assertNotIn("riel_seam", block)
 
     def test_the_run_verbs_travel_in_the_door_line(self):
         block = self.block()
-        self.assertIn("new|validate|activate|rebase|status|list|slice", block)
-        self.assertIn("riel_project (new|validate|status)", block)
-        self.assertIn("riel_shape (new|validate)", block)
+        self.assertIn(
+            "create|status|list|validate|update|activate|pause|resume|"
+            "supersede|abandon|archive|slice", block)
+        self.assertIn("riel_project (create|update|status|validate)", block)
+        self.assertIn("riel_shape (create|update|validate|status|list)", block)
+        self.assertIn("riel_clean", block)
+        self.assertNotIn("rebase", block.lower())
+        self.assertNotIn("new|validate", block)
 
     def test_stays_within_the_section_budget(self):
         block = self.block()
@@ -76,7 +76,6 @@ class SectionTest(unittest.TestCase):
         self.assertLessEqual(len(block), section.SECTION_MAX_CHARS)
 
     def test_the_note_yields_to_the_budget(self):
-        """Nothing is cut mid-sentence: the operator's note is dropped whole."""
         original = section.SECTION_MAX_CHARS
         try:
             core = len(section.HEAD) + len(section.index_line()) + len(section._door_line()) + 4
@@ -107,8 +106,6 @@ class SectionTest(unittest.TestCase):
         finally:
             section.SECTION_MAX_CHARS = original
 
-    # -- the switches (fail-open) ------------------------------------------
-
     def test_context_switch_off_renders_nothing(self):
         fake_hermes_config({"context": False})
         self.assertEqual(section.render({"cwd": self.tmp}), "")
@@ -121,8 +118,6 @@ class SectionTest(unittest.TestCase):
         sys.modules.pop("hermes_cli", None)
         sys.modules.pop("hermes_cli.config", None)
         self.assertTrue(section.render({"cwd": self.tmp}))
-
-    # -- the operator's line -----------------------------------------------
 
     def test_harness_note_renders_last_when_set(self):
         fake_hermes_config({"harness_note": "your harness defers tools: use tool_search"})
@@ -141,8 +136,6 @@ class SectionTest(unittest.TestCase):
 
     def render(self):
         return section.render({"cwd": self.tmp})
-
-    # -- static only: no volatile state, no engine call --------------------
 
     def test_render_has_no_volatile_state_line_or_ledger_api(self):
         self.assertFalse(hasattr(section, "state_line"))
@@ -167,8 +160,6 @@ class SectionTest(unittest.TestCase):
 
 
 class GuideWiringTest(unittest.TestCase):
-    """The section reads the guide's own files — the index cannot drift from them."""
-
     def test_the_index_line_names_every_shipped_topic(self):
         line = section.index_line()
         topics = section.guide.topics()
@@ -180,7 +171,6 @@ class GuideWiringTest(unittest.TestCase):
     def test_section_module_does_not_import_ledger_status(self):
         source = (PLUGIN / "section.py").read_text(encoding="utf-8")
         self.assertNotIn("ledger_status", source)
-        self.assertNotIn("importlib.util.spec_from_file_location", source.split("try:", 1)[-1])
 
     def test_no_hermes_import_at_module_level(self):
         for name in ("section.py", "settings.py"):

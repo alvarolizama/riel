@@ -2,15 +2,14 @@
 
 One block, rendered once per session and frozen into the prompt by Hermes
 (`ctx.register_system_prompt_section`, position `after_memory`). Hermes writes
-the system prompt ONCE per session (the `system_prompt.py` snapshot), so this
-block MUST be static: volatile worktree state would go stale the moment it is
-frozen. The live state is read on demand through
-`riel_run(verb="status", run=<slug>)`.
+the system prompt ONCE per session, so this block MUST be static: volatile
+worktree state would go stale the moment it is frozen. Live state is read on
+demand through the `riel_*` tools.
 
 The rules that keep it honest:
 
-  * **No engine call, no ledger read.** The block never touches `.riel/`; it
-    only names the door (`riel_guide`), the seven tools and the topics that
+  * **No engine call, no state read.** The block never touches `.riel/`; it
+    only names the door (`riel_guide`), the six tools and the topics that
     exist right now.
   * **The files are the truth.** The topic list comes from `guide/*.md` at
     render time, so the block cannot drift from the prose.
@@ -47,7 +46,8 @@ settings = _load.settings()
 PLUGIN_DIR = Path(__file__).resolve().parent
 
 HEAD = (
-    "Riel — steering for long tasks: externalized state (.riel/runs/<slug>.md: the contract's definition, "
+    "Riel — steering for long tasks: externalized state (.riel/runs/slug.json "
+    "canonical JSON with a generated markdown view: the contract's definition, "
     "execution state, typed gate evidence) fed by the shaping. The prose ships "
     "with this plugin and is read through the riel_guide tool."
 )
@@ -69,10 +69,10 @@ def index_line() -> str:
 def _door_line() -> str:
     return (
         "Door: everything Riel does is a tool — riel_guide, riel_project "
-        "(new|validate|status), riel_shape "
-        "(new|validate), riel_run (new|validate|activate|rebase|status|"
-        "list|slice), riel_note, riel_clean, riel_check (deferred: "
-        "reach them with tool_search \"riel\"). No command line, no PATH."
+        "(create|update|status|validate), riel_shape (create|update|validate|"
+        "status|list), riel_run (create|status|list|validate|update|activate|"
+        "pause|resume|supersede|abandon|archive|slice), riel_note, riel_clean "
+        "(deferred: reach them with tool_search \"riel\"). No command line, no PATH."
     )
 
 

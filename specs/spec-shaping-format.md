@@ -1,180 +1,72 @@
-# Spec 2 — Shaping format (`riel-shaping/v3`)
+# Spec 2 — Shaping format (riel-shape/v4)
 
-A shaping is optional research preceding one run. It asks ONE question and
-answers it. It lives at `.riel/shapings/<slug>.md`; several coexist, one per
-question or project track. It is editable while researching and frozen by
-revision when execution activates. It never records Definition nodes, cursor
-position, gate results or Evidence. Local task state stays in the worktree's
-gitignored `.riel/`.
+A shaping is optional research preceding one run. It asks one question and answers it with sourced findings. In Riel 6.0.0 a shaping lives at `.riel/shapings/slug.json` with `format: "riel-shape/v4"`, with a generated human view at `.riel/shapings/slug.md`. Several shapings coexist; a run binds at most one by slug. Shaping never records execution progress, gates or evidence.
 
-## Serialization
+## Canonical JSON and generated view
 
-A shaping is UTF-8 Markdown, identical wherever it was produced. The file opens
-with `# Shaping: <name>`, then the standalone marker carrying its uid before any
-`##` heading:
+```json
+{
+  "format": "riel-shape/v4",
+  "id": "shp_1a2b3c4d",
+  "slug": "checkout-tenant",
+  "question": "How do tenants isolate in checkout?",
+  "answer": "By the tenant_id column on orders, decided by the owner",
+  "decided_by": "owner",
+  "findings": [
+    {"id": "F1", "title": "orders already has tenant_id", "body": "free text", "source": "lib/repo/orders.ex:12-40#list_orders"}
+  ],
+  "not_wanted": ["One database per tenant — high operational cost"],
+  "decisions": ["Composite index on (tenant_id, inserted_at)"],
+  "open": [],
+  "created_at": 1735600000.0,
+  "updated_at": 1735600000.0
+}
+```
 
-    <!-- riel-shaping/v3 id:shp_xxxxxxxx -->
+The `id` is `shp_` plus a unique token minted on create. On `force: true` overwrite, the existing `id` is preserved so references by id do not break. The `.md` view is generated from the JSON on every write and starts with a comment saying it is generated and must not be edited by hand. The JSON is the truth.
 
-The uid is `shp_` plus 8 lowercase hex digits. It is the shaping's stable
-identity: a rename does not change it, and two files sharing one uid are
-refused. `shape new` mints a fresh uid while rendering; `--param id=shp_…`
-overrides it for a system that mints its own.
+## Fields and validation rules
 
-## Authoring guard
+- `question` and `answer`: required non-empty strings.
+- `decided_by`: optional string, default `""`; free text such as `"owner"` or a role.
+- `findings`: list; accepts plain strings (normalized to `{id: "F#", title: string, body: "", source: ""}`) or objects `{id?, title?, body?, source?}` with `title` or `body` non-empty. `id` auto-numbers `F1..Fn` when missing and must be unique.
+- `not_wanted`, `decisions`, `open`: lists of strings; object entries are normalized to readable strings.
+- A valid shaping has non-empty `question` and `answer`, at least one finding OR a non-empty `decided_by`, and no unfilled double-brace placeholders in text fields.
+- `create` and `update` validate structure and sources and refuse to save an invalid shaping. `update` accepts `allow_invalid: true` for work-in-progress research. `validate` and `status` report `valid`, `issues` and `warnings`.
 
-A shaping that still carries `{{placeholder}}` text is a SKELETON, not research:
-`shape validate` refuses it and lists every unfilled field by name. The same
-guard the Definition has — a shaping whose Facts, Not wanted or Open are still
-`{{…}}` must not back a run. Placeholders inside HTML comments do not count;
-they are documentation, never data.
+## Source formats and verification
 
-## Sections, in order
+A finding `source` is optional and is verified when it looks like a file reference. The file form is:
 
-1. `## Question` — ONE line, ONE question mark. Two questions are two shapings.
-2. `## Answer` — ONE line, no `?`, citing `— supported by F#` or
-   `— decided by: owner`.
-3. `## Findings` — `### F#` dossiers: heading = the citable claim, body = its
-   support, `— source: …, confidence …`, optional `#### Diagram`.
-4. `## Facts` — established constraints grounded in findings, no new `F#` ids.
-5. `## Not wanted` — `A#` options with `verdict: kept | discarded: <reason> |
-   deferred: <reason>`.
-6. `## What we want` — `We need`, `Claim seeds … — supported by F#`, `Scope: in … · out …`.
-7. `## Open` — LAST. `Q#` with `— settled by: <the cheapest test>` on the same line.
+`[repo@rev:|repository@rev:]path[:L1[-L2]][#symbol]`
 
-The order is enforced, and Open is last because it is the residue: what the
-shaping could not close after the answer, the evidence and the commission.
+- `repository@` is an alias of `repo@`.
+- Absolute paths and paths escaping the worktree (`realpath` outside the worktree) are rejected.
+- When `rev` is present and is not `HEAD`, the file is read at that commit with `git show rev:path` (five-second timeout). A missing file at that commit is an issue; the content is immutable even if the worktree changes.
+- `HEAD` or no revision reads the file from the worktree on disk.
+- Line ranges are optional; a range outside `1..len(lines)` is an issue.
+- `#symbol` is matched at word boundaries with `re.search(r"(?<![A-Za-z0-9_])" + re.escape(sym) + r"(?![A-Za-z0-9_])", text)`. A missing symbol is an issue; a symbol found in the file but outside the cited lines is a WARN only, leaving `valid: true`.
 
-HTML comments never create Findings, Facts, options or questions. Errors:
-duplicate finding ids, a finding without a source, an empty or multi-line
-Question, a Question without exactly one `?`, an empty or multi-line Answer, an
-Answer containing `?`, an Answer with no finding citation and no owner decision,
-an Answer citing a finding that does not exist, a missing section, and sections
-out of order.
+Non-file prefixes accepted without file checks: `http://`, `https://`, `cmd:`, `owner:`, `decision:`, `note:`. Free text such as `"benchmark: p50 4ms"` or `"PocketBase docs"` is not treated as a file. A value is checked as a file reference only when it starts with `repo@` or `repository@`, has the `path:digits` form, exists as a file in the worktree, or contains `/` without spaces and without a non-file prefix.
 
-## Question and Answer
+## Which actions verify sources
 
-The Question is the unit of decomposition: one shaping, one question, one run,
-one PR. The Answer is its resolution — epistemic, present tense, one line. It
-feeds the Contract's `### Why`.
+`shape create`, `shape update`, `shape validate` and `shape status` evaluate sources. `run validate` with a stored `slug` validates the linked shaping including its sources; `run validate` with a `spec` checks structure and that a named shaping exists only. `run create` and `run update` require the referenced shaping slug to exist but do not query sources. `run status`, `run list` and `note` never validate shaping sources. `project validate` checks graph structure and shaping existence.
 
-`## What we want` is different in kind: a commission to the executor, future
-tense, three transferable bullets. `We need` seeds the Objective, `Claim seeds`
-become the pre-registered `P#`, `Scope` becomes Constraints and DO NOT. The
-Answer never restates the deliverable, and What we want never restates the
-resolution.
+Validation returns `{"ok": true, "valid": bool, "issues": [...], "warnings": [...]}`. `create` validates basic structure and sources before writing and returns `ok: false` listing issues if a source is broken, so false sources are never stored. Generated Markdown is never accepted as input; only JSON is read.
 
-Whether an Answer semantically addresses its Question is a review judgment. The
-validator enforces the structural proxies (one line, no `?`, cited backing), not
-meaning.
+## Actions
 
-## Findings
+- `create`: args `slug` optional, `spec` dict, `force` optional. Refuses a repeated slug unless `force: true`. Returns `shape`, `valid` and `warnings`.
+- `update`: args `slug`, `spec` partial (keeps `id` and `created_at`), `allow_invalid` optional. Re-normalizes finding ids preserving explicit ones.
+- `validate`: args `slug`; returns `valid`, `issues`, `warnings`.
+- `status`: args `slug`; returns `shape`, `valid`, `issues`, `warnings`, `path`, `view`.
+- `list`: returns `shapes` summaries with `slug`, `id`, `question`, `answer`, `decided_by`, `findings_count`, `open_count`, `updated_at`.
 
-A finding is a dossier:
+## Relationship to runs
 
-    ### F1: <the citable claim, ONE line>
-    <the support: prose, measurements, what was read>
-    — source: repo@<commit>:<path>:<lines>#<symbol>, confidence high
-
-    #### Diagram
-    ```mermaid
-    flowchart TD
-      A["as it is"] --> B["as it would be"]
-    ```
-
-The heading is the claim; a `#### Diagram` (four hashes) stays inside its
-finding, while the next `###` ends it. The frozen Basis copies heading, source
-and confidence — never the body or the diagram — so a slice stays small.
-
-Only dossiers are parsed; the old one-line bullet register is not read. Clause
-separators accept ` — `, ` -- `, and ` – `.
-
-Repository evidence should record `repo@observed-commit:path:lines#symbol` (`repository@`
-is an accepted alias; both verify identically) or worktree-relative
-`path:lines#symbol`. URLs include a retrieval date. Benchmarks identify exact command and
-output. The observed commit pins what was investigated; it does not imply current code is
-unchanged. A reference being syntactically valid establishes location, not truth.
-
-Which verbs verify sources:
-
-- `shape validate [PATH]` — verifies;
-- `run validate` — verifies the linked shaping since 5.1.0;
-- `run activate` and `run rebase` — verify the linked shaping;
-- `project validate` and `project status` — verify every node's shaping through the
-  validated index; an invalid shaping makes the command fail;
-- `run status`, `run list` and `note` — do NOT revalidate shaping sources in their hot
-  path (they resolve the bound shaping by index only).
-
-`shape validate` and the other verifying verbs check repository source references
-(`repo@<rev>:<path>[:start[-end]][#symbol]`, the `repository@` alias, and local
-`<path>:start[-end][#symbol]`) against the worktree and repository:
-
-- missing files, paths escaping the worktree, out-of-range line numbers, or a
-  missing `#symbol` in the target file FAIL validation (a finding without any `— source:`
-  is also a hard error);
-- symbol matching is at word boundaries (`run` never matches `run_verb`);
-- a `#symbol` found in the file but outside the cited line range emits a WARN (exit 0);
-- a concrete `<rev>` other than `HEAD` is read with `git show <rev>:<path>` (immutable
-  even if the worktree changes); `HEAD` or no rev reads the current worktree (so an
-  uncommitted new file works);
-- non-file sources are accepted without file checks: URLs (`http:`, `https:`, `ftp:`,
-  any source containing `://`) and prefixes `cmd:`, `command:`, `benchmark:`, `bench:`,
-  `url:`, `issue:`, `pr:`, `note:`, `env:`, `doc:`, `docs:`, `spec:`, `rfc:`, `test:`,
-  `log:`, `mailto:` (case-insensitive).
-
-## Identity, location and revision
-
-Three separate facts, never conflated:
-
-- **uid** — who the shaping is. Stable across renames and copies.
-- **slug/path** — where it lives: `.riel/shapings/<slug>.md`. The slug is the
-  the author's choice.
-- **sha256** — which bytes. A revision pin, not an identity: research is mutable,
-  so every edit changes it.
-
-A run binds all three. Resolution prefers the uid recorded at activation, so a
-renamed file keeps its binding; the Definition's declaration is the authoring path.
-
-## Handoff and freezing
-
-Findings supporting Claims use `— anchor: shaping:F#`, and resolve against the
-ONE shaping the run declares under `### Shaping`. Activation validates that
-shaping, resolves all anchors as hard requirements and copies the selected
-Findings into a frozen `### Basis` inside the Contract's Context, carrying
-source, confidence, uid and shaping hash into slices without a dependency on the
-parent's shaping file.
-
-The engine's one exception to "a run binds one shaping": a run with no `###
-Shaping` declaration validates and activates with `shaping_sha256: none` ONLY
-when no claim anchors `shaping:F#`. If any claim anchors `shaping:F#` and no
-shaping is bound, activation refuses. A project node still requires a shaping,
-because project nodes are shapings.
-
-Open questions must be resolved, explicitly transferred into the Contract's Open
-(`riel_note`), or named out of scope. The engine does NOT transfer them
-automatically: the handoff is the author's obligation.
-
-`definition_sha256` covers the Definition including Basis; `shaping_sha256` pins
-the bound research. An edit to either makes the active run stale until explicit
-`rebase`, which advances the revision and REOPENS ALL gates and claims (every
-gate must be re-run). Editing a SIBLING shaping never makes this run stale.
-Evidence from older revisions remains for audit but no longer satisfies current
-claims or gates.
-
-## Authoring outside Riel
-
-Riel explains this format and validates it; it does not author shapings and it
-does not fetch them. `shape new` renders the skeleton to stdout and writes
-nothing. Any producer — an editor, a project system, an MCP server, an API, a
-copy-paste — writes the bytes into `.riel/shapings/`, and `shape validate`
-decides whether they are well formed. Transport is the producer's concern; the
-Markdown is the contract.
+A run binds a shaping with `spec.shaping = "slug"` (or `{"slug": "slug"}`) on create/update. The run stores `shaping: {"id": ..., "slug": ...}` and `shaping_sha` (a hash of the canonical shaping JSON). A changed shaping makes `status.shaping_changed` true and is refreshed by `run update`, but it never blocks `done`, never invalidates evidence and never forces a plan rewrite. Shaping is optional; a run without one has `shaping: null` and `shaping_changed: false`.
 
 ## No legacy support
 
-Only `riel-shaping/v3` is read. v1/v2 markers are refused with the missing-marker
-error; there is no converter, no dual register and no migration verb. A loose
-`.riel/shaping.md` is not resolved: shapings live in `.riel/shapings/`. An active
-run whose Metadata carries the pre-rename `plan_sha256` key — or no
-`definition_sha256` at all — is refused as stale: re-author the Definition and
-activate again. Upgrading is deliberate authoring, never a rewrite the engine
-invents.
+Only `riel-shape/v4` JSON is read. Markdown shapings from v3 and earlier are refused and not converted; there is no migration path. Write a new shaping with `riel_shape(verb="create")` or author valid JSON directly.

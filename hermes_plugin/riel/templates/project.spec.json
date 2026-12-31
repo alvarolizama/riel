@@ -1,0 +1,23 @@
+{
+  "title": "Multi-tenant rollout",
+  "nodes": [
+    {
+      "id": "S1",
+      "title": "Schema",
+      "question": "How do we store tenant ownership?",
+      "depends_on": []
+    },
+    {
+      "id": "S2",
+      "title": "Query boundary",
+      "question": "Where does tenant filtering live?",
+      "depends_on": ["S1"]
+    },
+    {
+      "id": "S3",
+      "title": "HTTP boundary",
+      "question": "How does the caller tenant reach the query?",
+      "depends_on": ["S2"]
+    }
+  ]
+}

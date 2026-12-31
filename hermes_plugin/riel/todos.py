@@ -84,14 +84,18 @@ def _is_slug_row(row, slug: str) -> bool:
 
 
 def synchronize(context=None, store=None, items=None, clear=False, session_id="",
-                slug=None):
+                slug=None, run_slug=None):
     """Replace only this contract's Riel rows; report the actual outcome.
 
     * ``clear=True`` removes EVERY `riel-` row (used by `riel_clean`).
-    * ``slug=<slug>`` replaces only rows whose id starts with
-      `riel-<slug>-`; user rows and other contracts' rows stay.
+    * ``slug=<slug>`` (or ``run_slug=<slug>``) replaces only rows whose id
+      starts with `riel-<slug>-`; user rows and other contracts' rows stay.
+      Passing ``items=[]`` with a slug clears just that run's rows — the v6
+      terminal-lifecycle cleanup for done/superseded/abandoned runs.
     * ``slug=None`` (direct legacy callers) replaces every `riel-` row.
     """
+    if slug is None and run_slug is not None:
+        slug = run_slug
     store = store or _store_for(context or _CONTEXT.get("context"), session_id)
     if store is None:
         return {"status": "unavailable", "namespace": TODO_PREFIX,
@@ -134,17 +138,19 @@ def synchronize(context=None, store=None, items=None, clear=False, session_id=""
 
 
 def attach(payload, context=None, store=None, items=None, clear=False, session_id="",
-           slug=None):
+           slug=None, run_slug=None):
     """Attach the sync result to a successful envelope when a store exists.
 
     When no store is reachable the payload is left untouched (no `todo_sync`
-    key, `stderr` untouched): the model gets a minimal answer and the run
-    state remains the source of truth.
+    key, no warnings): the model gets a minimal answer and the run state
+    remains the source of truth. Accepts both the v6 envelope (`ok: true`) and
+    legacy `exit_code` payloads.
     """
-    if payload.get("exit_code") != 0:
+    if payload.get("ok") is False or payload.get("exit_code") not in (0, None):
         return payload
     result = synchronize(
-        context, store, items=items, clear=clear, session_id=session_id, slug=slug)
+        context, store, items=items, clear=clear, session_id=session_id,
+        slug=slug, run_slug=run_slug)
     if result.get("status") != "unavailable":
         payload["todo_sync"] = result
     return payload

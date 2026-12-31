@@ -15,7 +15,8 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -24,21 +25,13 @@ PLUGIN = REPO / "hermes_plugin" / "riel"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO))
 
-import _stub_engine as stub  # noqa: E402
 from hermes_plugin.riel import commands, hooks, settings, tools  # noqa: E402
-
-stub.install(tools)
 
 WRITES = []
 
 
 def fake_hermes(values=None, writer=True):
-    """Install fake `hermes_cli.config` / `hermes_cli.plugins_state` over *values*.
-
-    The config surface the plugin reads comes back FROZEN — exactly what a
-    real config loader hands over after its own validation — so any mutation
-    the read path attempts explodes instead of sliding through.
-    """
+    """Install fake `hermes_cli.config` / `hermes_cli.plugins_state` over *values*."""
     live = dict(values or {})
     module = types.ModuleType("hermes_cli.config")
     setattr(module, "load_config_readonly",
@@ -64,11 +57,16 @@ def fake_hermes(values=None, writer=True):
         setattr(package, "plugins_state", state)
         sys.modules["hermes_cli.plugins_state"] = state
     else:
-        # No writer at all: the failure mode of a bare process / managed install.
         sys.modules.pop("hermes_cli.plugins_state", None)
         if hasattr(package, "plugins_state"):
             delattr(package, "plugins_state")
     return live
+
+
+def drop_fake_hermes():
+    for name in list(sys.modules):
+        if name.startswith("hermes_cli"):
+            sys.modules.pop(name, None)
 
 
 class SettingsTest(unittest.TestCase):
@@ -77,15 +75,13 @@ class SettingsTest(unittest.TestCase):
         self.live = fake_hermes({})
 
     def tearDown(self):
-        for name in list(sys.modules):
-            if name.startswith("hermes_cli"):
-                sys.modules.pop(name, None)
+        drop_fake_hermes()
 
     def test_reads_the_group_and_fails_open(self):
         self.assertTrue(settings.read_bool("tools"))
         self.live["tools"] = False
         self.assertFalse(settings.read_bool("tools"))
-        self.live["gate"] = "false"  # a string is not a switch
+        self.live["gate"] = "false"
         self.assertTrue(settings.read_bool("gate"))
         sys.modules.pop("hermes_cli", None)
         self.assertTrue(settings.read_bool("gate", True))
@@ -105,26 +101,38 @@ class SettingsTest(unittest.TestCase):
         self.live["gate_attempts"] = "many"
         self.assertEqual(hooks.gate_attempts(), 1, "junk falls back to 1")
 
+    def test_constants_and_group_keys(self):
+        self.assertEqual(settings.TIMEOUT_KEY, "gate_timeout")
+        self.assertEqual(settings.SYNC_TODOS_KEY, "sync_todos")
+        self.assertEqual(settings.GROUP_KEYS, ("gate", "tools", "context"))
+        self.assertNotIn(settings.TIMEOUT_KEY, settings.GROUP_KEYS)
+
     def test_validate_refuses_junk(self):
         for bad in ({}, {"nope": True}, {"tools": "off"}, {"harness_note": 7},
                     {"harness_note": "x" * (settings.NOTE_MAX_CHARS + 1)},
-                    {"gate_attempts": "many"},
-                    {"gate_attempts": True},
+                    {"gate_attempts": "many"}, {"gate_attempts": True},
                     {"gate_attempts": -1},
-                    {"gate_attempts": settings.ATTEMPTS_MAX + 1}):
+                    {"gate_attempts": settings.ATTEMPTS_MAX + 1},
+                    {"gate_timeout": 0}, {"gate_timeout": 3601},
+                    {"gate_timeout": True}, {"gate_timeout": "300"},
+                    {"sync_todos": "false"}, {"sync_todos": 1}):
             with self.assertRaises(settings.Rejected, msg=bad):
                 settings.validate(bad)
 
-    def test_validate_accepts_an_integer_attempts_value(self):
+    def test_validate_accepts_valid_values(self):
         self.assertEqual(settings.validate({"gate_attempts": 2}), {"gate_attempts": 2})
         self.assertEqual(settings.validate({"gate_attempts": 0}), {"gate_attempts": 0})
-        self.assertEqual(settings.validate({"gate_attempts": settings.ATTEMPTS_MAX}),
-                         {"gate_attempts": settings.ATTEMPTS_MAX})
+        self.assertEqual(settings.validate({"gate_timeout": 45}), {"gate_timeout": 45})
+        self.assertEqual(settings.validate({"sync_todos": False}), {"sync_todos": False})
 
     def test_state_carries_the_whole_surface(self):
         state = settings.state()
-        for key in (*settings.GROUP_KEYS, settings.NOTE_KEY, settings.ATTEMPTS_KEY):
+        for key in (*settings.GROUP_KEYS, settings.NOTE_KEY,
+                    settings.ATTEMPTS_KEY, settings.TIMEOUT_KEY,
+                    settings.SYNC_TODOS_KEY):
             self.assertIn(key, state)
+        self.assertEqual(state["gate_timeout"], 120)
+        self.assertTrue(state["sync_todos"])
 
     def test_apply_writes_through_hermes_and_returns_the_state(self):
         state = settings.apply({"tools": False, "harness_note": "deferred tools"})
@@ -133,6 +141,11 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(WRITES[0][0], "riel")
         self.assertEqual([segment for _p, segments, _v in WRITES for segment in segments],
                          ["tools", "harness_note"])
+        state = settings.apply({"gate_timeout": 45, "sync_todos": False})
+        self.assertEqual(state["gate_timeout"], 45)
+        self.assertFalse(state["sync_todos"])
+        self.assertIn(("riel", ("gate_timeout",), 45), WRITES)
+        self.assertIn(("riel", ("sync_todos",), False), WRITES)
 
     def test_a_refused_write_propagates(self):
         with self.assertRaises(PermissionError):
@@ -148,32 +161,46 @@ class GuardTest(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
-        for name in list(sys.modules):
-            if name.startswith("hermes_cli"):
-                sys.modules.pop(name, None)
-
-    def run_path(self):
-        return Path(self.tmp) / ".riel" / "runs" / "run.md"
+        drop_fake_hermes()
 
     def test_tools_off_refuses_without_running_the_engine(self):
         self.live["tools"] = False
-        payload = json.loads(tools.HANDLERS["riel_note"](
-            {"core": "must not run", "worktree": self.tmp}))
+        with mock.patch.object(tools, "_call_engine",
+                               side_effect=AssertionError("engine touched")):
+            payload = json.loads(tools.HANDLERS["riel_note"](
+                {"text": "must not run", "worktree": self.tmp}))
+        self.assertFalse(payload["ok"])
         self.assertIn("the 'tools' group is off", payload["error"])
         self.assertEqual(payload["group"], "tools")
-        self.assertFalse(self.run_path().exists(), "the engine ran while the group was off")
+        self.assertEqual(payload["tool"], "riel_note")
+        self.assertFalse((Path(self.tmp) / ".riel").exists(),
+                         "the engine ran while the group was off")
 
     def test_every_registered_tool_is_guarded(self):
         self.live["tools"] = False
+        self.assertEqual(len(tools.HANDLERS), 6)
         for name, handler in tools.HANDLERS.items():
             payload = json.loads(handler({"worktree": self.tmp}))
+            self.assertFalse(payload["ok"], name)
             self.assertIn("group is off", payload.get("error", ""), name)
+            self.assertEqual(payload["tool"], name)
+        self.assertIn(
+            "Re-enable it in the Riel chip or with /riel on tools. "
+            "The gate switch applies next turn; tool visibility updates on the "
+            "next turn's tool catalog.",
+            payload["hint"],
+        )
 
     def test_tools_on_runs_the_real_handler(self):
-        payload = json.loads(tools.HANDLERS["riel_note"](
-            {"core": "fact — x", "worktree": self.tmp}))
-        self.assertTrue(payload["passed"], payload)
-        self.assertTrue(self.run_path().exists())
+        with mock.patch.object(tools, "_call_engine", return_value={
+            "ok": True,
+            "contracts": [{"slug": "run", "lifecycle": "active"}],
+        }) as engine:
+            payload = json.loads(tools.HANDLERS["riel_run"](
+                {"verb": "list", "worktree": self.tmp}))
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(payload["contracts"][0]["slug"], "run")
+        engine.assert_called_once()
 
     def test_the_gate_reads_its_switch_per_call(self):
         self.assertTrue(hooks.gate_enabled())
@@ -184,6 +211,9 @@ class GuardTest(unittest.TestCase):
         hooks.SETTINGS["enabled"] = True
         self.live["gate"] = False
         self.assertIsNone(hooks.pre_verify(session_id="s1", attempt=0))
+        self.live["gate"] = True
+        self.live["tools"] = False
+        self.assertIsNone(hooks.pre_verify(session_id="s1", attempt=0))
 
 
 class CommandTest(unittest.TestCase):
@@ -192,20 +222,23 @@ class CommandTest(unittest.TestCase):
         self.live = fake_hermes({})
 
     def tearDown(self):
-        for name in list(sys.modules):
-            if name.startswith("hermes_cli"):
-                sys.modules.pop(name, None)
+        drop_fake_hermes()
 
     def test_status_prints_the_three_groups(self):
         out = commands.handle("")
         for group in settings.GROUP_KEYS:
             self.assertIn(group, out)
+        self.assertIn("timeout", out)
+        self.assertIn("sync", out)
 
     def test_off_writes_and_says_when_it_lands(self):
         out = commands.handle("off tools")
         self.assertIn("tools: off", out)
         self.assertIn("NEXT session", out)
         self.assertFalse(self.live["tools"])
+        out = commands.handle("off gate")
+        self.assertIn("gate: off", out)
+        self.assertIn("NEXT turn", out)
 
     def test_unknown_group_is_reported(self):
         self.assertIn("Unknown group", commands.handle("off nope"))
@@ -217,13 +250,27 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.live["harness_note"], "")
 
     def test_note_over_the_cap_is_refused_not_truncated(self):
-        """The same 400-char promise the POST route makes, `/riel note` keeps."""
         out = commands.handle("note " + "x" * (settings.NOTE_MAX_CHARS + 1))
         self.assertIn("note refused", out)
         self.assertNotIn("harness_note", self.live)
 
+    def test_timeout_and_sync_commands(self):
+        out = commands.handle("timeout 300")
+        self.assertIn("gate_timeout: 300s", out)
+        self.assertEqual(self.live["gate_timeout"], 300)
+        self.assertIn("refused", commands.handle("timeout 0"))
+        self.assertIn("Usage", commands.handle("timeout"))
+        out = commands.handle("sync off")
+        self.assertIn("sync_todos: off", out)
+        self.assertFalse(self.live["sync_todos"])
+        self.assertIn("sync_todos: on", commands.handle("sync on"))
+        self.assertIn("Usage", commands.handle("sync maybe"))
+
+    def test_usage_names_the_commands(self):
+        for phrase in ("timeout", "sync", "note", "status"):
+            self.assertIn(phrase, commands.USAGE)
+
     def test_a_refused_write_is_reported_not_hidden(self):
-        """No writer (a bare process, a managed install): say it, do not pretend."""
         fake_hermes({}, writer=False)
         self.assertIn("Could not write", commands.handle("on gate"))
 

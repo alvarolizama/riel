@@ -1,68 +1,58 @@
-"""Tool handlers — machinery for the Riel plugin.
+"""Tool handlers — the six-tool Riel plugin surface (v6).
 
-Every task handler runs the **bundled engine** in-process. The engine's runner
-binds every path to the worktree by parameter and takes EXPLICIT per-call
-sinks — ``run_verb(argv, worktree=…, out=…, err=…)`` — so this module never
-touches ``redirect_stdout``: a global redirect is shared state, and a gateway
-process serves several sessions at once. The engine stays the sole writer of
-`.riel/`: this module adds no run semantics, no format, no state of its own.
+Every task handler calls the **bundled v6 engine** through ONE public function,
+`_call_engine(resource, action, args, worktree, timeout=60.0)`, which invokes
+`engine.dispatch(request, worktree)` in-process (the fast path, ~1 ms per
+call, no chdir and no global stream redirection) and falls back to the CLI
+subprocess shape `run.py --worktree DIR '<json request>'` only when the engine
+module cannot be imported. The engine stays the sole writer of `.riel/`:
+canonical JSON state plus its generated markdown view.
 
-Isolation without a subprocess: the engine resolves `.riel/` from the explicit
-worktree argument, never from the process cwd — an `os.chdir` would be global
-state shared by every session in a gateway, while a worktree parameter is
-per-call. The fast path costs ~1 ms per call instead of ~40 ms; the fallback
-keeps the same `--worktree` subprocess shape for the rare interpreter that
-cannot load the engine.
+The surface is SIX typed tools:
 
-The surface is SEVEN typed tools (the project/shaping/run model — the
-seven doors, no compatibility shims):
+  * `riel_guide`   — the prose (no engine call);
+  * `riel_project` — create | update | status | validate;
+  * `riel_shape`   — create | update | validate | status | list;
+  * `riel_run`     — create | status | list | validate | update | activate |
+                     pause | resume | supersede | abandon | archive | slice;
+  * `riel_note`    — gate runs (evidence by command, automatic proves) and
+                     text/decision/open/close notes;
+  * `riel_clean`   — archive .riel/ by default, `force=true` wipes it.
 
-  * `riel_guide` — the prose (no engine call);
-  * `riel_project` — new | validate | status, the ordering of shapings;
-  * `riel_shape` — new | validate, one question's evidence;
-  * `riel_run`   — new | validate | activate | rebase | status | list | slice;
-    activation and every later mutation also refresh the session's checks;
-  * `riel_note`  — run-state writes, gates included (the engine executes the
-    gate's command and records the evidence E#; a caller never passes an
-    exit code);
-  * `riel_clean` — wipe the worktree's `.riel/` (archiving is opt-in);
-  * `riel_check` — the delivery check on one file.
+The envelope to the model is always one flat JSON object:
 
-Rules this module follows by construction (see `_load.py`):
+  * success: `{"tool": ..., "worktree": ..., "ok": true, ...fields}`
+  * failure: `{"tool": ..., "worktree": ..., "ok": false, "error": "..."}`
 
-  * one loader — no by-path dance here;
-  * one worktree resolver — no per-handler cwd guesses;
-  * one envelope — `{tool, worktree, exit_code, passed, stdout, stderr}` from
-    every tool, NEGATIVES INCLUDED (an error is an envelope at exit_code 1,
-    never a bare `{error: …}`).
+Handlers never raise: every exception becomes an `ok: false` envelope. Unknown
+parameters are refused BEFORE the engine is touched, with the accepted list.
+The `tools` group switch is enforced both by the Hermes `check_fn` and here.
 
-Stdlib only, and importable outside Hermes: nothing here imports Hermes at
-module level, so the repo's test suite can exercise these handlers directly.
+Stdlib only, and importable outside Hermes: nothing imports Hermes at module
+level, so the repo suite drives these handlers directly.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 import os
-import re
 import subprocess
 import sys
-
-def _sibling_load(filename: str):
-    spec = importlib.util.spec_from_file_location("riel_plugin_" + filename,
-                                                  os.path.join(os.path.dirname(__file__), filename))
-    if spec is None or spec.loader is None:
-        raise ImportError("cannot load Riel sibling module: " + filename)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
 
 try:  # a package import when the host loaded us as one …
     from . import _load, todos as _todos
 except ImportError:  # … and a by-path load when it did not (repo suite, dashboard)
+    def _sibling_load(filename: str):
+        spec = importlib.util.spec_from_file_location(
+            "riel_plugin_" + filename,
+            os.path.join(os.path.dirname(__file__), filename))
+        if spec is None or spec.loader is None:
+            raise ImportError("cannot load Riel sibling module: " + filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     _load = _sibling_load("_load.py")
     _todos = _sibling_load("todos.py")
 
@@ -70,171 +60,102 @@ ENGINE = _load.ENGINE
 TIMEOUT_SECS = 60
 ENGINE_MISSING_HINT = "reinstall the plugin: hermes plugins update riel"
 
-PROJECT_VERBS = ("new", "validate", "status")
-SHAPE_VERBS = ("new", "validate")
-RUN_VERBS = ("new", "validate", "activate", "rebase", "status", "list", "slice")
-MAX_PARAMS = 24
+PROJECT_VERBS = ("create", "update", "status", "validate")
+SHAPE_VERBS = ("create", "update", "validate", "status", "list")
+RUN_VERBS = (
+    "create", "status", "list", "validate", "update",
+    "activate", "pause", "resume", "supersede", "abandon", "archive", "slice",
+)
+TERMINAL_LIFECYCLES = ("done", "superseded", "abandoned")
 
+# Accepted parameter names per tool. These are mirrored EXACTLY by
+# `schemas.build_schemas` (properties keys); the test suite asserts equality so
+# a schema that forgets a handler parameter can never reject it before the
+# handler runs.
+GUIDE_ARG_KEYS = ("topic", "section", "full", "worktree")
+PROJECT_ARG_KEYS = ("verb", "title", "nodes", "spec", "force", "worktree")
+SHAPE_ARG_KEYS = (
+    "verb", "slug", "spec", "question", "answer", "force", "allow_invalid",
+    "worktree",
+)
+RUN_ARG_KEYS = (
+    "verb", "slug", "run", "phase", "by", "reason", "spec", "objective",
+    "title", "activate", "force", "reset_baseline", "worktree",
+)
+NOTE_ARG_KEYS = (
+    "run", "slug", "gates", "command", "covering", "claims", "partial",
+    "timeout", "text", "decision", "open", "settled_by", "close", "answer",
+    "evidence", "worktree",
+)
+CLEAN_ARG_KEYS = ("force", "worktree")
 
-def _params():
-    """`engine/params.py` — the one declaration of `riel_note`'s parameters."""
-    return _load.sibling("riel_engine_params", "engine/params.py")
+ACCEPTED = {
+    "riel_guide": GUIDE_ARG_KEYS,
+    "riel_project": PROJECT_ARG_KEYS,
+    "riel_shape": SHAPE_ARG_KEYS,
+    "riel_run": RUN_ARG_KEYS,
+    "riel_note": NOTE_ARG_KEYS,
+    "riel_clean": CLEAN_ARG_KEYS,
+}
+
+# ------------------------------------------------------------------ envelope --
 
 
 def _dump(payload) -> str:
-    """JSON for the caller — already-JSON strings pass through untouched."""
-    return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    """JSON for the caller (handlers always return a JSON string)."""
+    if isinstance(payload, str):
+        return payload
+    return json.dumps(payload, ensure_ascii=False)
 
 
-def _error(message: str, **extra) -> str:
-    return _dump(_load.error(message, **extra))
+def _ok(tool: str, worktree: str, **fields) -> dict:
+    payload = {"tool": tool, "worktree": worktree, "ok": True}
+    payload.update(fields)
+    return payload
+
+
+def _err(tool: str, worktree: str, message: str, **fields) -> dict:
+    payload = {"tool": tool, "worktree": worktree, "ok": False, "error": str(message)}
+    payload.update(fields)
+    return payload
 
 
 def _worktree(args: dict, kwargs: dict) -> str:
     return _load.worktree(kwargs, args.get("worktree"))
 
 
-def _engine_call(argv, worktree, timeout=TIMEOUT_SECS):
-    """Run the engine and return ``(exit_code, stdout, stderr)`` — never raises.
-
-    In-process through the cached engine module when available (explicit
-    worktree, explicit sinks — no chdir, no global redirect); falls back to the
-    ``--worktree`` subprocess shape when the engine cannot load in this
-    interpreter. No envelope, no TodoStore side effect, no wrapper: the caller
-    parses what the engine wrote.
-    """
-    engine = _engine()
-    if engine is not None:
-        out, err = io.StringIO(), io.StringIO()
-        code = 1
-        try:
-            code = engine.run_verb(argv, worktree=worktree, out=out, err=err)
-        except SystemExit as exc:  # argparse refusals
-            code = exc.code if isinstance(exc.code, int) else 1
-        except Exception as exc:  # a jammed verb must not jam the caller
-            err.write("{}: {}\n".format(type(exc).__name__, exc))
-            code = 1
-        return (1 if code is None else int(code)), out.getvalue(), err.getvalue()
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(ENGINE), "--worktree", worktree, *argv],
-            cwd=worktree, capture_output=True, text=True, timeout=timeout,
-        )
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
-    except subprocess.TimeoutExpired:
-        return 124, "", f"the engine timed out after {timeout}s"
-    except Exception as exc:
-        return 1, "", "{}: {}\n".format(type(exc).__name__, exc)
-
-
-def _single_run_slug(worktree: str) -> str:
-    """Stem of the only contract in `.riel/runs/`, or `""` — filesystem only."""
-    try:
-        folder = os.path.join(worktree, ".riel", "runs")
-        if not os.path.isdir(folder):
-            return ""
-        names = [n[:-3] for n in sorted(os.listdir(folder))
-                 if n.endswith(".md") and not n.endswith(".bak.md")]
-        return names[0] if len(names) == 1 else ""
-    except OSError:
+def _text(value) -> str:
+    if value is None:
         return ""
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip()
 
 
-def _todo_sync(payload: dict, args: dict, kwargs: dict, tool: str, verb: str = "",
-               rows=None, slug=None) -> dict:
-    """Refresh the calling session's checks after a successful mutation.
-
-    Bounded and opt-in:
-      * only successful mutating verbs reach the TodoStore — `riel_clean`
-        clears every `riel-` row of the session, `riel_note` uses the `todos`
-        and `slug` already present in its JSON response (ZERO extra engine
-        calls), and `riel_run` activate/rebase makes ONE `run status` call for
-        that contract (status includes `todos` because `--no-todos` is not
-        passed there);
-      * reads (`status`/`list`) pass `--no-todos` to the engine and never
-        touch the TodoStore;
-      * the `sync_todos` switch off ⇒ no TodoStore access and no warning.
-    """
-    if payload.get("exit_code") != 0:
-        return payload
-    try:
-        if not _load.settings().read_bool("sync_todos", True):
-            return payload
-    except Exception:
-        pass
-    worktree = payload.get("worktree") or _worktree(args, kwargs)
-    session_id = str(kwargs.get("session_id") or "")
-    try:
-        if tool == "riel_clean":
-            return _todos.attach(payload, items=[], clear=True, session_id=session_id)
-        if tool == "riel_note":
-            if rows is None:
-                return payload
-            return _todos.attach(payload, items=rows, slug=slug, session_id=session_id)
-        if tool == "riel_run" and verb in ("activate", "rebase"):
-            selector = str(args.get("run") or "").strip()
-            argv = ["run", "status"] + (["--run", selector] if selector else [])
-            code, out, err = _engine_call(argv, worktree)
-            if code != 0:
-                return payload
-            try:
-                state = json.loads(out or "{}")
-            except ValueError:
-                return payload
-            if not isinstance(state, dict) or state.get("error"):
-                return payload
-            items = state.get("todos")
-            if not isinstance(items, list):
-                return payload
-            target = str(state.get("slug") or selector or "").strip()
-            if not target:
-                target = _single_run_slug(worktree)
-            return _todos.attach(payload, items=items, slug=target, session_id=session_id)
-    except Exception:
-        return payload
-    return payload
-
-
-def _run(argv: list, args: dict, kwargs: dict, tool: str, verb: str = "") -> str:
-    """Run the engine against the worktree; always return a JSON string, never raise.
-
-    Fast path: the engine loaded IN-PROCESS; `run_verb` binds every path to
-    the worktree by parameter (no chdir — safe in a multiplexed gateway) and
-    takes explicit `out`/`err` sinks, so nothing here redirects a global
-    stream. Fallback: the same subprocess call, when the engine cannot load in
-    this interpreter. `tool`/`verb` are the envelope's provenance: WHICH tool
-    answered and, when the tool takes one, with which verb.
-    """
-    worktree = _worktree(args, kwargs)
-    if not os.path.isdir(worktree):
-        return _error(f"worktree is not a directory: {worktree}", tool=tool, worktree=worktree)
-    if not ENGINE.exists():
-        return _error(
-            "bundled engine is missing — the package has no engine/ tree",
-            tool=tool, worktree=worktree, path=str(ENGINE), hint=ENGINE_MISSING_HINT,
-        )
-    code, stdout, stderr = _engine_call(argv, worktree, timeout=TIMEOUT_SECS)
-    payload = _load.envelope(
+def _unknown_error(args: dict, allowed: tuple, tool: str, worktree: str):
+    unknown = sorted(set(args) - set(allowed))
+    if not unknown:
+        return None
+    names = ", ".join("'{}'".format(key) for key in unknown)
+    return _err(
         tool, worktree,
-        exit_code=1 if code is None else int(code),
-        stdout=stdout, stderr=stderr,
+        "unknown parameter {} for {} (accepted: {})".format(
+            names, tool, ", ".join(sorted(allowed))),
+        accepted=list(allowed),
     )
-    if verb:
-        payload["verb"] = verb
-    payload = _todo_sync(payload, args, kwargs, tool, verb)
-    return _dump(payload)
 
+
+# -------------------------------------------------------------------- engine --
 
 _ENGINE: dict = {"module": None}
 
 
 def _engine():
-    """The bundled engine loaded in-process; None when it cannot load — YET.
+    """The bundled v6 engine loaded in-process; None when it cannot load — YET.
 
-    Only a SUCCESSFUL load is cached. A failed one is retried on the next
-    call: the engine ships inside an installable copy and a half-written
-    update (`hermes plugins update`) must not poison the loader for the life
-    of the process — the call after the update lands works, with no restart.
+    Only a SUCCESSFUL load that exposes `dispatch` is cached. A failed load is
+    retried on the next call so a half-written update (`hermes plugins update`)
+    never poisons the loader for the life of the process.
     """
     if _ENGINE["module"] is not None:
         return _ENGINE["module"]
@@ -245,451 +166,704 @@ def _engine():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     except Exception:
-        return None  # not cached: the next call tries again
+        return None
+    if not callable(getattr(module, "dispatch", None)):
+        return None
     _ENGINE["module"] = module
     return module
 
 
-def _check_unknown(args: dict, allowed: tuple, tool: str) -> str:
-    """Refuse unknown parameters with the same clear envelope `riel_note` uses."""
-    unknown = set(args) - set(allowed)
-    if not unknown:
-        return ""
-    return _error(
-        "{} received unknown parameter(s): {}".format(
-            tool, ", ".join(sorted(unknown))),
-        tool=tool, accepted=sorted(allowed),
-    )
+def _call_engine(resource: str, action: str, args, worktree: str,
+                 timeout: float = TIMEOUT_SECS) -> dict:
+    """Call the engine's `dispatch(request, worktree)`; ALWAYS return a dict.
 
-
-def _params_arg(raw, tool: str) -> "list | str":
-    """`[\"key=value\", …]` from the caller as the engine's `--param` pairs."""
-    if raw is None:
-        return []
-    if not isinstance(raw, list) or any(
-            not isinstance(item, str) or "=" not in item for item in raw):
-        return _error('params must be an array of "key=value" strings', tool=tool)
-    if len(raw) > MAX_PARAMS:
-        return _error(f"params accepts at most {MAX_PARAMS} entries", tool=tool)
-    argv: list = []
-    for item in raw:
-        argv += ["--param", item]
-    return argv
-
-
-def _verb_args(args: dict, verbs: tuple, tool: str) -> str:
-    verb = str(args.get("verb") or "").strip().lower()
-    if verb not in verbs:
-        return verb  # caller checks membership; "" and strays come back
-    return verb
-
-
-# --------------------------------------------------------------- project ---
-PROJECT_ARG_KEYS = ("verb", "params", "file", "worktree")
-SHAPE_ARG_KEYS = ("verb", "params", "file", "worktree")
-RUN_ARG_KEYS = ("verb", "params", "file", "run", "phase", "out", "worktree")
-CLEAN_ARG_KEYS = ("archive", "worktree")
-CHECK_ARG_KEYS = ("file", "mermaid", "worktree")
-GUIDE_ARG_KEYS = ("topic", "section", "full", "worktree")
-
-
-def riel_project(args: dict, **kwargs) -> str:
-    """The project — the ORDER in which a set of shapings gets executed.
-
-    `new` RENDERS the project template to stdout (the editor is the writing
-    path — the tool never writes `.riel/project.md`), `validate` checks the
-    graph of shapings, `status` derives each shaping's progress from the runs'
-    own evidence (every contract in `.riel/runs/`). Nothing here authors a
-    shaping or writes state.
+    Fast path: in-process `dispatch` (explicit worktree, no shared state).
+    Fallback: `python3 run.py --worktree DIR '<json request>'` bounded by
+    `timeout`. Every error or exception is a clean `{"ok": False, "error": ...}`;
+    nothing here raises or returns a traceback.
     """
-    bad = _check_unknown(args, PROJECT_ARG_KEYS, "riel_project")
-    if bad:
-        return bad
-    verb = _verb_args(args, PROJECT_VERBS, "riel_project")
-    if verb not in PROJECT_VERBS:
-        return _error("unsupported verb for riel_project", tool="riel_project",
-                      verb=verb, allowed=list(PROJECT_VERBS))
-    argv = ["project", verb]
-    if verb == "new":
-        params = _params_arg(args.get("params"), "riel_project")
-        if isinstance(params, str):
-            return params
-        argv += params
-    else:
-        target = str(args.get("file") or "").strip()
-        if target:
-            argv.append(os.path.expanduser(target))
-    return _dump(_run(argv, args, kwargs, tool="riel_project", verb=verb))
-
-
-# ---------------------------------------------------------------- shaping ---
-def riel_shape(args: dict, **kwargs) -> str:
-    """The shaping — the evidence (Spec 7) before any run is authored.
-
-    `new` RENDERS the shaping template to stdout (the editor is the writing
-    path — the tool never writes a shaping file), `params` as
-    `[\"key=value\", …]` fill the placeholders; `validate` checks the
-    structural rules over `file`.
-    """
-    bad = _check_unknown(args, SHAPE_ARG_KEYS, "riel_shape")
-    if bad:
-        return bad
-    verb = _verb_args(args, SHAPE_VERBS, "riel_shape")
-    if verb not in SHAPE_VERBS:
-        return _error("unsupported verb for riel_shape", tool="riel_shape",
-                      verb=verb, allowed=list(SHAPE_VERBS))
-    argv = ["shape", verb]
-    if verb == "new":
-        params = _params_arg(args.get("params"), "riel_shape")
-        if isinstance(params, str):
-            return params
-        argv += params
-    else:
-        target = str(args.get("file") or "").strip()
-        if target:
-            argv.append(os.path.expanduser(target))
-    return _dump(_run(argv, args, kwargs, tool="riel_shape", verb=verb))
-
-
-# ------------------------------------------------------------------- run ----
-def riel_run(args: dict, **kwargs) -> str:
-    """The run — ONE door for a contract in `.riel/runs/<slug>.md`.
-
-    `new` PRINTS the draft template — the agent saves it under `.riel/runs/`
-    itself, then `validate` (the strict riel-run/v1 rules, hashing
-    definition+shaping) and `activate` (freezes the definition, computes the
-    hashes, opens r1). `rebase` re-freezes the hashes after a definition/shaping
-    edit, `status` answers one contract's state as ONE JSON object,
-    `list` enumerates every contract with its state, `slice` extracts one phase
-    (`phase` required) as a child packet. Contracts are executed IN PLACE at
-    `.riel/runs/<slug>.md`; several may be active at once, and `run` selects one.
-    """
-    bad = _check_unknown(args, RUN_ARG_KEYS, "riel_run")
-    if bad:
-        return bad
-    verb = _verb_args(args, RUN_VERBS, "riel_run")
-    if verb not in RUN_VERBS:
-        return _error("unsupported verb for riel_run", tool="riel_run",
-                      verb=verb, allowed=list(RUN_VERBS))
-
-    argv = ["run", verb]
-    if verb == "new":
-        params = _params_arg(args.get("params"), "riel_run")
-        if isinstance(params, str):
-            return params
-        argv += params
-    elif verb == "slice":
-        phase = str(args.get("phase") or "").strip()
-        if not phase:
-            return _error("riel_run verb='slice' needs 'phase' (the phase id)", tool="riel_run")
-        argv.append(phase)
-        out = str(args.get("out") or "").strip()
-        if out:
-            argv += ["-o", os.path.expanduser(out)]
-    elif verb == "validate":
-        # the one verb that takes a file: the draft may live anywhere
-        target = str(args.get("file") or "").strip()
-        if target:
-            argv.append(os.path.expanduser(target))
-    # Every verb but `new` acts on a contract in .riel/runs/. With one
-    # matching contract the selector is optional; with several it is required.
-    # `list` accepts the selector as an optional filter too.
-    selector = str(args.get("run") or "").strip()
-    if selector and verb != "new":
-        argv += ["--run", selector]
-    if verb in ("status", "list"):
-        argv.append("--no-todos")
-    return _dump(_run(argv, args, kwargs, tool="riel_run", verb=verb))
-
-
-# ------------------------------------------------------------------ note ----
-def _note_argv(args: dict) -> list:
-    """Map the tool's arguments onto the engine's flags — derived from params.py.
-
-    Every parameter comes from `engine/params.py`; the wrapper re-types
-    nothing. Repeat parameters travel as ONE array from the caller (`claims`)
-    and land as repeated flags (`note_caller_name` in `_load.py`).
-    """
-    argv: list = []
-    for param in _load.note_params(_params()):
-        name = param["name"]
-        flag, kind = param["flag"], param.get("kind", "str")
-        caller_name = _load.note_caller_name(param)
-        value = args.get(caller_name)
-        if value is None or (kind != "bool" and isinstance(value, str) and not value.strip()):
-            continue
-        if caller_name != name:
-            if not isinstance(value, list) or any(not isinstance(i, str) for i in value):
-                raise ValueError(f"{caller_name} must be an array of strings")
-            for item in value:
-                argv += [flag, item]
-        elif kind == "bool":
-            if not isinstance(value, bool):
-                raise ValueError(f"{caller_name} must be a boolean, got {value!r}")
-            if value:
-                argv.append(flag)
-        elif kind == "int":
-            if isinstance(value, bool):
-                raise ValueError(f"{caller_name} must be an integer, got {value!r}")
-            try:
-                argv += [flag, str(int(value))]
-            except (TypeError, ValueError):
-                raise ValueError(f"{caller_name} must be an integer, got {value!r}") from None
-        else:
-            argv += [flag, str(value)]
-    return argv
-
-
-def _note_param_names() -> list:
-    """The caller-facing names the note tool accepts (the schema's contract)."""
-    return [_load.note_caller_name(p) for p in _load.note_params(_params())]
-
-
-def _note_fallback(payload: dict) -> str:
-    """Fallback for an engine that answered non-JSON (old stdout shape)."""
-    match = re.search(
-        r"gate_exit_code:\s*(\d+)\s*\|\s*gate_passed:\s*(true|false)",
-        payload.get("stdout") or "",
-    )
-    if match:
-        payload["gate_exit_code"] = int(match.group(1))
-        payload["gate_passed"] = (match.group(2) == "true")
-        payload["passed"] = payload["gate_passed"]
-        payload["note_ok"] = True
-    return _dump(payload)
-
-
-def riel_note(args: dict, **kwargs) -> str:
-    """Write to the run state — and run its gates.
-
-    The engine runs with `--json`: its stdout is ONE structured object carrying
-    the human message, evidence ids, claim/gate words, gate exit code/passed
-    and the todo projection. This handler turns that into the tool envelope:
-    top-level ``exit_code`` is ONLY whether the note was written (0 once the
-    contract recorded it); the gate's own result lives in ``gate_exit_code`` /
-    ``gate_passed``, and ``passed`` mirrors ``gate_passed`` for a gate note
-    (True for notes that run no gate). ``todo_sync`` feeds the session
-    TodoStore; ``todos`` itself is never echoed back to the model.
-    """
-    unknown = set(args) - set(_note_param_names()) - {"worktree"}
-    if unknown:
-        return _error(
-            "riel_note received unknown parameter(s): {}".format(
-                ", ".join(sorted(unknown))),
-            tool="riel_note", accepted=_note_param_names(),
-        )
-    try:
-        argv = _note_argv(args)
-    except ValueError as exc:
-        return _error(str(exc), tool="riel_note")
-    if not argv:
-        return _error(
-            "riel_note needs at least one content flag",
-            tool="riel_note",
-            accepted=_note_param_names(),
-            note=(
-                "a gate takes gates=['G1'], covering='alcance', "
-                "claims=['P1'] and command only when the gate has none frozen — "
-                "the engine runs it and records the evidence"
-            ),
-        )
-    if args.get("timeout") is None and "--timeout" not in argv:
+    wt = str(worktree or "")
+    request = {
+        "resource": str(resource),
+        "action": str(action),
+        "args": dict(args or {}),
+    }
+    engine = _engine()
+    if engine is not None and callable(getattr(engine, "dispatch", None)):
         try:
-            setting = _load.settings().read("gate_timeout", 120)
-        except Exception:
-            setting = 120
-        if isinstance(setting, int) and not isinstance(setting, bool) and setting > 0:
-            argv += ["--timeout", str(setting)]
-    argv = [*argv, "--json"]
-    raw = _run(["note", *argv], args, kwargs, tool="riel_note")
+            result = engine.dispatch(request, wt)
+        except Exception as exc:
+            return {"ok": False, "error": "{}: {}".format(type(exc).__name__, exc)}
+        if isinstance(result, dict):
+            return result
+        return {"ok": False, "error": "engine dispatch did not return an object"}
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        return raw
-    if payload.get("exit_code") != 0:
-        return raw
-    try:
-        res = json.loads(payload.get("stdout") or "")
-    except (ValueError, TypeError):
-        return _note_fallback(payload)
-    if not isinstance(res, dict):
-        return _note_fallback(payload)
-    gate_passed = res.get("gate_passed")
-    passed = True if gate_passed is None else (gate_passed is True)
-    result = _load.envelope(
-        "riel_note", payload.get("worktree", ""),
-        exit_code=0,
-        stdout=(res.get("message") or "") + "\n",
-        stderr=payload.get("stderr") or "",
-    )
-    result["passed"] = passed
-    result["note_ok"] = True
-    result["gate_exit_code"] = res.get("gate_exit_code")
-    result["gate_passed"] = gate_passed
-    result["evidence_ids"] = res.get("evidence") or []
-    result["revision"] = res.get("revision")
-    result["done"] = res.get("done")
-    result["claims"] = res.get("claims")
-    result["gates"] = res.get("gates")
-    result["current_phase"] = res.get("current_phase")
-    result["next"] = res.get("next")
-    result["dirty_since_evidence"] = res.get("dirty_since_evidence")
-    result["scope_violations"] = res.get("scope_violations") or []
-    result["stuck_gates"] = res.get("stuck_gates") or {}
-    result["open"] = res.get("open")
-    rows = res.get("todos")
-    if isinstance(rows, list):
-        result = _todo_sync(result, args, kwargs, "riel_note",
-                            rows=rows, slug=res.get("slug"))
-    return _dump(result)
-
-
-def riel_clean(args: dict, **kwargs) -> str:
-    """Remove EVERYTHING inside the worktree's `.riel/`: the run, project.md,
-    shapings/, the contracts and any other file. Only the lock and `archive/`
-    stay. Archiving is OPT-IN (`archive=true`) and lands in `.riel/archive/`,
-    verified by sha256 before anything is removed. Without it the removal is not
-    recoverable — `.riel/` is gitignored local state. Ask the user before
-    cleaning a worktree whose state is not yours.
-    """
-    if "scope" in args:
-        return _error(
-            "riel_clean no longer takes 'scope' — it cleans all of .riel/; "
-            "pass archive=true to keep a verified copy first",
-            tool="riel_clean")
-    bad = _check_unknown(args, CLEAN_ARG_KEYS, "riel_clean")
-    if bad:
-        return bad
-    argv = ["clean"] + (["--archive"] if args.get("archive") else [])
-    return _run(argv, args, kwargs, tool="riel_clean")
-
-
-def riel_check(args: dict, **kwargs) -> str:
-    """A file's delivery check: dense markers, the graph digest and — when asked
-    with `mermaid=true` — the parser-level check of every mermaid block (mmdc).
-
-    ONE engine call: the engine's `check` verb runs the report functions in
-    one process, and this handler folds them into the shared envelope.
-    """
-    bad = _check_unknown(args, CHECK_ARG_KEYS, "riel_check")
-    if bad:
-        return bad
-    target = str(args.get("file") or "").strip()
-    if not target:
-        return _error("riel_check needs 'file'", tool="riel_check")
-    argv = ["check", os.path.expanduser(target)]
-    if args.get("mermaid"):
-        argv.append("--mermaid")
-    raw = json.loads(_run(argv, args, kwargs, tool="riel_check"))
-    if raw.get("error") or raw.get("exit_code") is None:
-        return _dump(raw)
-    try:
-        body = json.loads(raw.get("stdout") or "{}")
-    except ValueError:
-        return _dump(raw)
-    halves = {}
-    for name, half in (body.get("halves") or {}).items():
-        passed = bool(half.get("passed"))
-        halves[name] = {
-            "exit_code": 0 if passed else 1,
-            "passed": passed,
-            "stdout": half.get("stdout") or "",
-            "stderr": "",
+        proc = subprocess.run(
+            [sys.executable, str(ENGINE), "--worktree", wt,
+             json.dumps(request, ensure_ascii=False)],
+            cwd=wt if os.path.isdir(wt) else None,
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "the engine timed out after {}s".format(timeout)}
+    except Exception as exc:
+        return {"ok": False, "error": "{}: {}".format(type(exc).__name__, exc)}
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return {
+            "ok": False,
+            "error": (proc.stderr or "").strip() or "engine did not return JSON",
         }
-    ok = bool(body.get("passed"))
-    payload = _load.envelope(
-        "riel_check", raw.get("worktree", ""), exit_code=0 if ok else 1,
-        stdout="\n".join((half["stdout"] or "") for half in halves.values()).strip(),
-        stderr=raw.get("stderr") or "",
-        file=body.get("file") or target,
-    )
-    payload.update(halves)
-    return _dump(payload)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        # CLI contract is one JSON line; be forgiving if extra noise preceded it.
+        lines = [line for line in raw.splitlines() if line.strip()]
+        try:
+            parsed = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            parsed = None
+    if not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "error": (proc.stderr or "").strip() or "engine did not return JSON",
+        }
+    return parsed
 
+
+# -------------------------------------------------------------------- todos --
+
+def _sync_enabled() -> bool:
+    try:
+        return bool(_load.settings().read_bool("sync_todos", True))
+    except Exception:
+        return True
+
+
+def _session_id(kwargs: dict) -> str:
+    return str(kwargs.get("session_id") or "")
+
+
+def _has_todo_store(session_id: str) -> bool:
+    try:
+        return _todos._store_for(_todos._CONTEXT.get("context"), session_id) is not None
+    except Exception:
+        return False
+
+
+def _sync_contract_todos(contract, rows, slug, worktree: str, session_id: str) -> None:
+    """Publish (or clear) ONE contract's rows in the session TodoStore.
+
+    Only a real store is touched: when no store is reachable `_store_for`
+    returns None and this is a silent no-op (no warnings, no extra engine call).
+    Terminal lifecycles clear `riel-<slug>-*` rows so no checks are left hanging.
+    """
+    if not _sync_enabled():
+        return
+    contract = contract if isinstance(contract, dict) else {}
+    target = _text(slug) or _text(contract.get("slug"))
+    if not target:
+        return
+    try:
+        lifecycle = contract.get("lifecycle")
+        if lifecycle in TERMINAL_LIFECYCLES:
+            _todos.synchronize(items=[], slug=target, session_id=session_id)
+            return
+        if not isinstance(rows, list):
+            if not _has_todo_store(session_id):
+                return
+            res = _call_engine(
+                "run", "status",
+                {"slug": target, "include_todos": True}, worktree,
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                inner = res.get("contract")
+                if isinstance(inner, dict):
+                    rows = inner.get("todos")
+        if isinstance(rows, list):
+            _todos.synchronize(items=rows, slug=target, session_id=session_id)
+    except Exception:
+        # TodoStore is a side effect; it must never break a tool response.
+        pass
+
+
+def _clear_all_todos(session_id: str) -> None:
+    if not _sync_enabled():
+        return
+    try:
+        _todos.synchronize(clear=True, session_id=session_id)
+    except Exception:
+        pass
+
+
+def _clean_contract(contract):
+    """A status dict without the internal `todos` projection."""
+    if not isinstance(contract, dict):
+        return contract
+    clean = dict(contract)
+    clean.pop("todos", None)
+    return clean
+
+
+# ------------------------------------------------------------------- parsers --
+
+def _merge_spec(args: dict, extra_keys=("objective", "title")) -> dict:
+    raw = args.get("spec")
+    spec = dict(raw) if isinstance(raw, dict) else {}
+    for key in extra_keys:
+        if key in args and args[key] is not None:
+            spec[key] = args[key]
+    return spec
+
+
+def _resolve_slug(args: dict, tool: str, worktree: str):
+    """`(slug, error_envelope)`: slug wins over the `run` alias; disagreement refuses."""
+    slug = _text(args.get("slug"))
+    alias = _text(args.get("run"))
+    if slug and alias and slug != alias:
+        return "", _err(
+            tool, worktree,
+            "slug ('{}') and run ('{}') disagree — pass one".format(slug, alias),
+        )
+    return slug or alias, None
+
+
+# --------------------------------------------------------------- riel_guide --
 
 def riel_guide(args: dict, **kwargs) -> str:
-    """Riel's prose — the index (no `topic`), one guide's outline, or a section.
-
-    Reads the package's own `guide/`, so it needs no worktree state and runs no
-    engine: the prose ships with the plugin. A topic answers with that guide's
-    SECTION OUTLINE by default; `full=true` pays for the whole body, and
-    `section=` reads one `## heading`. The envelope is the shared one, with the
-    text in `stdout` ONLY (never duplicated in a second field).
-    """
-    bad = _check_unknown(args, GUIDE_ARG_KEYS, "riel_guide")
-    if bad:
-        return bad
-    module = _load.guide()
+    """Riel's prose — index (no topic), a guide's outline, one section, or full body."""
     worktree = _worktree(args, kwargs)
-    topic = str(args.get("topic") or "").strip()
-    section = str(args.get("section") or "").strip() or None
+    bad = _unknown_error(args, GUIDE_ARG_KEYS, "riel_guide", worktree)
+    if bad:
+        return _dump(bad)
+    module = _load.guide()
+    topic = _text(args.get("topic"))
+    section = _text(args.get("section")) or None
+    full = bool(args.get("full"))
 
     if not topic:
         rows = module.entries()
         if not rows:
-            return _error(
+            return _dump(_err(
+                "riel_guide", worktree,
                 "the package ships no guide/ prose",
-                tool="riel_guide", worktree=worktree,
                 path=str(module.GUIDE_DIR), hint=ENGINE_MISSING_HINT,
-            )
+            ))
         text = module.index_text()
-        payload = _load.envelope("riel_guide", worktree, stdout=text,
-                                 topic=None, topics=module.topics(), bytes=len(text))
-        return _dump(payload)
+        return _dump(_ok(
+            "riel_guide", worktree,
+            topic=None, section=None,
+            markdown=text, bytes=len(text.encode("utf-8")),
+        ))
 
-    text, error_info = module.read(topic, section, bool(args.get("full")))
+    text, error_info = module.read(topic, section, full)
     if error_info:
-        payload = dict(error_info)
-        payload["tool"] = "riel_guide"
-        payload["worktree"] = worktree
-        payload["exit_code"] = 1
-        payload["passed"] = False
-        payload.setdefault("stdout", "")
-        payload.setdefault("stderr", payload.get("error", ""))
-        return _dump(payload)
-    payload = _load.envelope("riel_guide", worktree, stdout=text, topic=topic,
-                             section=section, full=bool(args.get("full")),
-                             bytes=len(text))
-    return _dump(payload)
+        extra = {k: v for k, v in error_info.items() if k != "error"}
+        return _dump(_err(
+            "riel_guide", worktree,
+            error_info.get("error") or "guide error", **extra
+        ))
+    return _dump(_ok(
+        "riel_guide", worktree,
+        topic=topic, section=section,
+        markdown=text, bytes=len(text.encode("utf-8")),
+    ))
+
+
+# ------------------------------------------------------------- riel_project --
+
+def riel_project(args: dict, **kwargs) -> str:
+    """The project — the ORDER in which a set of shapings gets executed."""
+    worktree = _worktree(args, kwargs)
+    bad = _unknown_error(args, PROJECT_ARG_KEYS, "riel_project", worktree)
+    if bad:
+        return _dump(bad)
+    verb = _text(args.get("verb")).lower()
+    if verb not in PROJECT_VERBS:
+        return _dump(_err(
+            "riel_project", worktree,
+            "unsupported verb for riel_project: '{}'".format(verb),
+            verb=verb, allowed=list(PROJECT_VERBS),
+        ))
+
+    raw_spec = args.get("spec")
+    spec = dict(raw_spec) if isinstance(raw_spec, dict) else {}
+    if args.get("title") is not None:
+        spec["title"] = args["title"]
+    if args.get("nodes") is not None:
+        spec["nodes"] = args["nodes"]
+
+    engine_args: dict = {}
+    if verb == "create":
+        engine_args["spec"] = spec
+        if args.get("force") is not None:
+            engine_args["force"] = bool(args["force"])
+    elif verb == "update":
+        if spec:
+            engine_args["spec"] = spec
+        if args.get("title") is not None:
+            engine_args["title"] = args["title"]
+        if args.get("nodes") is not None:
+            engine_args["nodes"] = args["nodes"]
+    elif verb == "validate":
+        if spec:
+            engine_args["spec"] = spec
+
+    res = _call_engine("project", verb, engine_args, worktree)
+    if not isinstance(res, dict) or not res.get("ok"):
+        message = (res.get("error") if isinstance(res, dict) else None) or "engine error"
+        return _dump(_err("riel_project", worktree, message))
+
+    if verb == "validate":
+        return _dump(_ok(
+            "riel_project", worktree,
+            valid=bool(res.get("valid", False)),
+            issues=list(res.get("issues") or []),
+            warnings=list(res.get("warnings") or []),
+        ))
+    return _dump(_ok("riel_project", worktree, project=res.get("project")))
+
+
+# --------------------------------------------------------------- riel_shape --
+
+def riel_shape(args: dict, **kwargs) -> str:
+    """The shaping — ONE question's evidence before any run is authored."""
+    worktree = _worktree(args, kwargs)
+    bad = _unknown_error(args, SHAPE_ARG_KEYS, "riel_shape", worktree)
+    if bad:
+        return _dump(bad)
+    verb = _text(args.get("verb")).lower()
+    if verb not in SHAPE_VERBS:
+        return _dump(_err(
+            "riel_shape", worktree,
+            "unsupported verb for riel_shape: '{}'".format(verb),
+            verb=verb, allowed=list(SHAPE_VERBS),
+        ))
+    slug = _text(args.get("slug"))
+    spec = _merge_spec(args, extra_keys=("question", "answer"))
+
+    engine_args: dict = {}
+    if verb == "create":
+        engine_args["spec"] = spec
+        if slug:
+            engine_args["slug"] = slug
+        if args.get("force") is not None:
+            engine_args["force"] = bool(args["force"])
+    elif verb == "update":
+        if slug:
+            engine_args["slug"] = slug
+        if spec:
+            engine_args["spec"] = spec
+        if args.get("allow_invalid") is not None:
+            engine_args["allow_invalid"] = bool(args["allow_invalid"])
+    elif verb == "validate":
+        if slug:
+            engine_args["slug"] = slug
+    elif verb == "status":
+        if slug:
+            engine_args["slug"] = slug
+    # list takes no arguments
+
+    res = _call_engine("shape", verb, engine_args, worktree)
+    if not isinstance(res, dict) or not res.get("ok"):
+        message = (res.get("error") if isinstance(res, dict) else None) or "engine error"
+        return _dump(_err("riel_shape", worktree, message))
+
+    if verb == "list":
+        return _dump(_ok(
+            "riel_shape", worktree,
+            shapes=list(res.get("shapes") or []),
+        ))
+    if verb == "validate":
+        return _dump(_ok(
+            "riel_shape", worktree,
+            valid=bool(res.get("valid", False)),
+            issues=list(res.get("issues") or []),
+            warnings=list(res.get("warnings") or []),
+        ))
+    if verb == "status":
+        fields = {
+            "shape": res.get("shape"),
+            "valid": bool(res.get("valid", False)),
+            "issues": list(res.get("issues") or []),
+            "warnings": list(res.get("warnings") or []),
+            "path": res.get("path"),
+            "view": res.get("view"),
+        }
+        return _dump(_ok("riel_shape", worktree, **fields))
+    # create / update
+    fields = {
+        "shape": res.get("shape"),
+        "valid": bool(res.get("valid", True)),
+    }
+    if "issues" in res:
+        fields["issues"] = list(res.get("issues") or [])
+    if "warnings" in res:
+        fields["warnings"] = list(res.get("warnings") or [])
+    return _dump(_ok("riel_shape", worktree, **fields))
+
+
+# ----------------------------------------------------------------- riel_run --
+
+def _run_engine_args(verb: str, args: dict, slug: str, worktree: str):
+    """`(engine_args, error_envelope)` — exact dispatch args per verb."""
+    if verb == "create":
+        engine_args = {"spec": _merge_spec(args, ("objective", "title"))}
+        if slug:
+            engine_args["slug"] = slug
+        if args.get("activate") is not None:
+            engine_args["activate"] = bool(args["activate"])
+        if args.get("force") is not None:
+            engine_args["force"] = bool(args["force"])
+        engine_args["include_todos"] = True
+        return engine_args, None
+
+    if verb == "status":
+        engine_args = {"slug": slug} if slug else {}
+        return engine_args, None
+
+    if verb == "list":
+        return {}, None
+
+    if verb == "validate":
+        spec = _merge_spec(args, ("objective", "title"))
+        if spec:
+            return {"spec": spec}, None
+        if slug:
+            return {"slug": slug}, None
+        return {}, None
+
+    if verb == "update":
+        if not slug:
+            return None, _err("riel_run", worktree, "riel_run verb='update' needs 'slug'")
+        engine_args = {"slug": slug}
+        spec = _merge_spec(args, ("objective", "title"))
+        if spec:
+            engine_args["spec"] = spec
+        if args.get("activate") is not None:
+            engine_args["activate"] = bool(args["activate"])
+        if args.get("reset_baseline") is not None:
+            engine_args["reset_baseline"] = bool(args["reset_baseline"])
+        engine_args["include_todos"] = True
+        return engine_args, None
+
+    if not slug:
+        return None, _err(
+            "riel_run", worktree,
+            "riel_run verb='{}' needs 'slug'".format(verb),
+        )
+
+    if verb in ("activate", "resume"):
+        return {"slug": slug, "include_todos": True}, None
+    if verb == "archive":
+        return {"slug": slug}, None
+    if verb in ("pause", "abandon"):
+        engine_args = {"slug": slug}
+        reason = _text(args.get("reason"))
+        if reason:
+            engine_args["reason"] = reason
+        return engine_args, None
+    if verb == "supersede":
+        by = _text(args.get("by"))
+        if not by:
+            return None, _err(
+                "riel_run", worktree,
+                "riel_run verb='supersede' needs 'by' (successor slug)",
+            )
+        return {"slug": slug, "by": by}, None
+    if verb == "slice":
+        phase = args.get("phase")
+        if isinstance(phase, str):
+            phase = phase.strip()
+        if phase is None or phase == "":
+            return None, _err(
+                "riel_run", worktree,
+                "riel_run verb='slice' needs 'phase' (the phase id)",
+            )
+        return {"slug": slug, "phase": phase}, None
+    return None, _err("riel_run", worktree, "unsupported verb '{}'".format(verb))
+
+
+def riel_run(args: dict, **kwargs) -> str:
+    """The run — ONE door for a contract in .riel/runs/slug.json."""
+    worktree = _worktree(args, kwargs)
+    bad = _unknown_error(args, RUN_ARG_KEYS, "riel_run", worktree)
+    if bad:
+        return _dump(bad)
+    verb = _text(args.get("verb")).lower()
+    if verb not in RUN_VERBS:
+        return _dump(_err(
+            "riel_run", worktree,
+            "unsupported verb for riel_run: '{}'".format(verb),
+            verb=verb, allowed=list(RUN_VERBS),
+        ))
+    slug, conflict = _resolve_slug(args, "riel_run", worktree)
+    if conflict:
+        return _dump(conflict)
+    engine_args, early = _run_engine_args(verb, args, slug, worktree)
+    if early:
+        return _dump(early)
+
+    res = _call_engine("run", verb, engine_args, worktree)
+    if not isinstance(res, dict) or not res.get("ok"):
+        message = (res.get("error") if isinstance(res, dict) else None) or "engine error"
+        return _dump(_err("riel_run", worktree, message))
+
+    if verb == "list":
+        contracts = [
+            _clean_contract(item) for item in (res.get("contracts") or [])
+            if isinstance(item, dict)
+        ]
+        return _dump(_ok("riel_run", worktree, contracts=contracts))
+
+    if verb == "validate":
+        return _dump(_ok(
+            "riel_run", worktree,
+            valid=bool(res.get("valid", False)),
+            issues=list(res.get("issues") or []),
+            warnings=list(res.get("warnings") or []),
+        ))
+
+    if verb == "slice":
+        return _dump(_ok("riel_run", worktree, slice=res.get("slice")))
+
+    if verb == "archive":
+        return _dump(_ok(
+            "riel_run", worktree,
+            archived_slug=res.get("archived_slug", slug),
+            archived_to=res.get("archived_to"),
+        ))
+
+    raw_contract = res.get("contract")
+    contract = _clean_contract(raw_contract) if isinstance(raw_contract, dict) else {}
+    rows = raw_contract.pop("todos", None) if isinstance(raw_contract, dict) else None
+    target_slug = contract.get("slug") or slug
+
+    if verb in ("create", "update", "activate", "resume"):
+        if not (verb == "create" and contract.get("lifecycle") == "draft"):
+            _sync_contract_todos(
+                contract, rows, target_slug, worktree, _session_id(kwargs))
+
+    fields = {"contract": contract}
+    if isinstance(res.get("warnings"), list):
+        fields["warnings"] = res["warnings"]
+    if "reopened_gates" in res:
+        fields["reopened_gates"] = list(res.get("reopened_gates") or [])
+    return _dump(_ok("riel_run", worktree, **fields))
+
+
+# ---------------------------------------------------------------- riel_note --
+
+def _note_engine_args(args: dict, slug: str, default_timeout: int) -> dict:
+    engine_args: dict = {}
+    if slug:
+        engine_args["slug"] = slug
+    for key in ("gates", "command", "covering", "claims", "partial", "timeout",
+                "text", "decision", "open", "settled_by", "close", "answer",
+                "evidence"):
+        value = args.get(key)
+        if value is not None:
+            engine_args[key] = value
+    engine_args["default_timeout"] = default_timeout
+    return engine_args
+
+
+def _note_timeout_setting() -> int:
+    try:
+        value = _load.settings().read("gate_timeout", 120)
+    except Exception:
+        value = 120
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 120
+
+
+def riel_note(args: dict, **kwargs) -> str:
+    """Write to the run state — and run its gates (or a note/open/close)."""
+    worktree = _worktree(args, kwargs)
+    bad = _unknown_error(args, NOTE_ARG_KEYS, "riel_note", worktree)
+    if bad:
+        return _dump(bad)
+
+    # Copy so normalization never mutates the caller's dict.
+    normalized = dict(args)
+    for key in ("close", "evidence"):
+        value = normalized.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            normalized[key] = str(value)
+    slug, conflict = _resolve_slug(normalized, "riel_note", worktree)
+    if conflict:
+        return _dump(conflict)
+
+    for key in ("gates", "claims"):
+        value = normalized.get(key)
+        if value is not None and (
+                not isinstance(value, list)
+                or any(not isinstance(item, str) for item in value)):
+            return _dump(_err(
+                "riel_note", worktree,
+                "{} must be an array of strings".format(key),
+            ))
+    timeout = normalized.get("timeout")
+    if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0):
+        return _dump(_err(
+            "riel_note", worktree,
+            "timeout must be a positive integer (seconds)",
+        ))
+
+    default_timeout = _note_timeout_setting()
+    effective_timeout = timeout if isinstance(timeout, int) and timeout > 0 else default_timeout
+    engine_args = _note_engine_args(normalized, slug, default_timeout)
+
+    res = _call_engine(
+        "note", "write", engine_args, worktree,
+        timeout=float(effective_timeout + 30),
+    )
+    if not isinstance(res, dict) or not res.get("ok"):
+        message = (res.get("error") if isinstance(res, dict) else None) or "engine error"
+        return _dump(_err("riel_note", worktree, message))
+
+    raw_contract = res.get("contract")
+    contract = _clean_contract(raw_contract) if isinstance(raw_contract, dict) else {}
+    rows = raw_contract.pop("todos", None) if isinstance(raw_contract, dict) else None
+    target_slug = contract.get("slug") or slug
+    _sync_contract_todos(
+        contract, rows, target_slug, worktree, _session_id(kwargs))
+
+    is_gate = (
+        isinstance(res.get("results"), list)
+        or "gate_passed" in res
+        or "evidence_ids" in res
+    )
+    if is_gate:
+        results_out = []
+        for row in res.get("results") or []:
+            if isinstance(row, dict):
+                kept = {}
+                for key in ("evidence", "gates", "claims", "exit_code",
+                            "passed", "out_tail"):
+                    if key in row:
+                        kept[key] = row[key]
+                results_out.append(kept)
+            else:
+                results_out.append(row)
+        passed = bool(res.get("passed", False))
+        scope_violations = res.get("scope_violations")
+        if scope_violations is None:
+            scope_violations = contract.get("scope_violations") or []
+        return _dump(_ok(
+            "riel_note", worktree,
+            passed=passed,
+            gate_passed=bool(res.get("gate_passed", passed)),
+            evidence_ids=list(res.get("evidence_ids") or []),
+            results=results_out,
+            done=contract.get("done", False),
+            lifecycle=contract.get("lifecycle"),
+            claims=contract.get("claims", {}),
+            gates=contract.get("gates", {}),
+            open=contract.get("open", {}),
+            scope_violations=list(scope_violations or []),
+            current_phase=contract.get("current_phase"),
+            next=contract.get("next"),
+        ))
+
+    fields = {
+        "passed": bool(res.get("passed", True)),
+        "done": contract.get("done", False),
+        "lifecycle": contract.get("lifecycle"),
+        "open": contract.get("open", {}),
+    }
+    if res.get("question_id") is not None:
+        fields["question_id"] = res.get("question_id")
+    if isinstance(res.get("notes_count"), int):
+        fields["notes_count"] = res.get("notes_count")
+    return _dump(_ok("riel_note", worktree, **fields))
+
+
+# --------------------------------------------------------------- riel_clean --
+
+def riel_clean(args: dict, **kwargs) -> str:
+    """Archive `.riel/` by default (`force=true` wipes it without a new archive)."""
+    worktree = _worktree(args, kwargs)
+    bad = _unknown_error(args, CLEAN_ARG_KEYS, "riel_clean", worktree)
+    if bad:
+        return _dump(bad)
+    engine_args = {"force": bool(args.get("force", False))}
+    res = _call_engine("clean", "run", engine_args, worktree)
+    if not isinstance(res, dict) or not res.get("ok"):
+        message = (res.get("error") if isinstance(res, dict) else None) or "engine error"
+        return _dump(_err("riel_clean", worktree, message))
+    if res.get("cleaned"):
+        _clear_all_todos(_session_id(kwargs))
+    fields = {
+        key: value for key, value in res.items()
+        if key not in ("ok", "tool", "worktree")
+    }
+    return _dump(_ok("riel_clean", worktree, **fields))
 
 
 # ------------------------------------------------------------------- guard ---
-# The `tools` group switch. The check_fn Hermes runs hides a tool from the
-# model, but `dispatch` does not re-evaluate it — a prompt frozen before the
-# switch still knows the tool — so the handler refuses too, BEFORE the engine.
-# Fail-open on the read; explicit refusal on the call.
-def _group_off_error(group: str, tool: str = "") -> str:
-    return _error(
-        f"the '{group}' group is off — this tool would not run",
-        group=group, tool=tool,
+
+def _group_off_error(group: str, tool: str = "", worktree: str = "") -> str:
+    return _dump(_err(
+        tool, worktree,
+        "the '{}' group is off — this tool would not run".format(group),
+        group=group,
         hint=(
             "Re-enable it in the Riel chip or with /riel on " + group
             + ". The gate switch applies next turn; tool visibility updates "
             "on the next turn's tool catalog."
         ),
-    )
+    ))
 
 
 def _guard(fn):
+    name = getattr(fn, "__name__", "handler")
+
     def handler(args: dict, **kwargs) -> str:
         try:
             enabled = _load.settings().read_bool("tools", True)
         except Exception:
             enabled = True  # fail-open: a broken settings read never disables work
         if not enabled:
-            return _group_off_error("tools", getattr(fn, "__name__", ""))
-        return fn(args, **kwargs)
+            worktree = ""
+            try:
+                worktree = _worktree(args if isinstance(args, dict) else {}, kwargs)
+            except Exception:
+                pass
+            return _group_off_error("tools", name, worktree)
+        try:
+            return fn(args, **kwargs)
+        except Exception as exc:  # a handler must never throw at the model
+            worktree = ""
+            try:
+                worktree = _worktree(args if isinstance(args, dict) else {}, kwargs)
+            except Exception:
+                pass
+            return _dump(_err(
+                name, worktree,
+                "{}: {}".format(type(exc).__name__, exc),
+            ))
 
-    handler.__name__ = getattr(fn, "__name__", "handler")
+    handler.__name__ = name
     return handler
 
 
+# The public handler functions ARE guarded (the `tools` switch + exception
+# boundary), so both HANDLERS and direct module calls have the same contract.
+riel_guide = _guard(riel_guide)
+riel_project = _guard(riel_project)
+riel_shape = _guard(riel_shape)
+riel_run = _guard(riel_run)
+riel_note = _guard(riel_note)
+riel_clean = _guard(riel_clean)
+
 HANDLERS = {
-    "riel_guide": _guard(riel_guide),
-    "riel_project": _guard(riel_project),
-    "riel_shape": _guard(riel_shape),
-    "riel_run": _guard(riel_run),
-    "riel_note": _guard(riel_note),
-    "riel_clean": _guard(riel_clean),
-    "riel_check": _guard(riel_check),
+    "riel_guide": riel_guide,
+    "riel_project": riel_project,
+    "riel_shape": riel_shape,
+    "riel_run": riel_run,
+    "riel_note": riel_note,
+    "riel_clean": riel_clean,
 }

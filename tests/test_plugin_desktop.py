@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,8 +40,6 @@ DASHBOARD = PLUGIN / "dashboard"
 DESKTOP = PLUGIN / "desktop"
 
 sys.path.insert(0, str(HERE))
-
-import _stub_engine as stub  # noqa: E402
 
 CLIENT_CWD = "/tmp/riel-statusbar-test-worktree"
 ALLOWED_SPECIFIERS = {"@hermes/plugin-sdk", "react", "react/jsx-runtime"}
@@ -440,92 +439,186 @@ class DesktopWiringTest(unittest.TestCase):
 
 
 class ReadRunTest(unittest.TestCase):
-    """`ledger_status.read_run` driven through the stub engine."""
+    """`ledger_status` against v6 `.json` contracts and a mocked engine call."""
 
     @classmethod
     def setUpClass(cls):
-        cls.status = load_module("riel_ledger_status", DASHBOARD / "ledger_status.py")
-        stub.install(cls.status.tools)
+        cls.status = load_module("riel_ledger_status_v6", DASHBOARD / "ledger_status.py")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="riel-status-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    def write_contract(self, root, slug="demo", markdown="# Run: demo\n"):
+        runs = Path(root) / ".riel" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / f"{slug}.json").write_text(json.dumps({"slug": slug}), encoding="utf-8")
+        (runs / f"{slug}.md").write_text(markdown, encoding="utf-8")
+        return runs
+
+    def status_dict(self, slug="demo", lifecycle="active", done=False, **over):
+        base = {
+            "slug": slug, "title": "T", "objective": "O",
+            "lifecycle": lifecycle, "done": done, "rev": 3,
+            "current_phase": "F1", "ready_phases": ["F1"], "next": "run G1",
+            "claims": {"P1": "open"}, "gates": {"G1": "pending"}, "open": {},
+            "scope_violations": [], "stuck_gates": {},
+            "focus": {"phase": "F1", "pending_gates": [], "open_claims": [],
+                      "do_not": []},
+        }
+        base.update(over)
+        return base
 
     def test_absent_run_is_reported_not_invented(self):
-        report = self.status.read_run(self.tmp, "run")
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               side_effect=AssertionError("engine called")):
+            report = self.status.read_run(self.tmp, "demo")
         self.assertFalse(report["present"])
         self.assertEqual(report["markdown"], "")
         self.assertIsNone(report["status"])
         self.assertNotIn("error", report)
 
     def test_directory_that_does_not_exist_reports_an_error(self):
-        report = self.status.read_run(str(Path(self.tmp) / "nope"), "run")
+        report = self.status.read_run(str(Path(self.tmp) / "nope"), "demo")
         self.assertFalse(report["present"])
         self.assertIn("not a directory", report["error"])
 
-    def test_reads_the_verbatim_markdown_and_the_status_object(self):
-        stub.seed(self.tmp, goal="ship the chip", next="wire the statusbar",
-                  claims=["P1"], gates=["G1"])
-        payload = json.loads(self.status.tools.riel_note({
-            "gates": ["G1"], "command": "true", "covering": "all",
-            "claims": ["P1"], "worktree": self.tmp}))
-        self.assertEqual(payload["exit_code"], 0, payload)
-        report = self.status.read_run(self.tmp, "run")
+    def test_reads_the_markdown_view_and_the_status_object(self):
+        self.write_contract(self.tmp, "demo", "# Run: demo\n\nbody\n")
+        status_data = self.status_dict("demo")
+        calls = []
+
+        def fake(resource, action, args, worktree, timeout=30):
+            calls.append((resource, action, args, worktree, timeout))
+            return {"ok": True, "contract": status_data}
+
+        with mock.patch.object(self.status.tools, "_call_engine", side_effect=fake):
+            report = self.status.read_run(self.tmp, "demo")
         self.assertTrue(report["present"])
-        self.assertIn("# Run:", report["markdown"])
-        self.assertIn("```riel-state", report["markdown"])
+        self.assertEqual(report["slug"], "demo")
+        self.assertEqual(report["markdown"], "# Run: demo\n\nbody\n")
         self.assertEqual(report["chars"], len(report["markdown"]))
-        status = report["status"]
-        self.assertIsInstance(status, dict, "the engine status is ONE JSON object")
-        self.assertEqual(status["goal"], "ship the chip")
-        self.assertEqual(status["status"], "active")
-        self.assertEqual(status["gates"]["G1"], "passed")
-        self.assertEqual(status["claims"]["P1"], "covered")
-        self.assertEqual(status["evidence"]["total"], 1)
+        self.assertEqual(report["status"], status_data)
         self.assertIsInstance(report["updated"], int)
         self.assertGreaterEqual(report["stale_secs"], 0)
+        self.assertEqual(calls[0][:3], ("run", "status", {"slug": "demo"}))
+        self.assertEqual(calls[0][3], os.path.realpath(self.tmp))
+        self.assertEqual(calls[0][4], self.status.TIMEOUT_SECS)
 
     def test_a_worktree_is_symlink_resolved_before_reading(self):
-        """The read goes through the REAL worktree, never a raw symlink path."""
         real = tempfile.mkdtemp(prefix="riel-real-")
-        self.addCleanup(shutil.rmtree, real, ignore_errors=True)
-        stub.seed(real, goal="via symlink")
+        self.addCleanup(shutil.rmtree, real, True)
+        self.write_contract(real, "demo")
         link = Path(self.tmp) / "link"
         link.symlink_to(real, target_is_directory=True)
-        report = self.status.read_run(str(link), "run")
+        status_data = self.status_dict("demo")
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               return_value={"ok": True, "contract": status_data}):
+            report = self.status.read_run(str(link), "demo")
         self.assertTrue(report["present"])
-        self.assertEqual(report["worktree"], os.path.realpath(real),
-                         "the report names the resolved worktree")
-        self.assertEqual(report["status"]["goal"], "via symlink")
+        self.assertEqual(report["worktree"], os.path.realpath(real))
+        self.assertEqual(report["status"], status_data)
 
     def test_never_raises_on_a_junk_worktree_argument(self):
         for value in ("", "   ", "/dev/null", "\x00"):
             with self.subTest(value=value):
-                report = self.status.read_run(value, "run")
+                report = self.status.read_run(value, "demo")
                 self.assertFalse(report["present"])
                 self.assertIsInstance(report, dict)
 
-    def test_read_runs_preserves_v5_fields_and_counts_dirty_and_scope_as_pending(self):
-        stub.seed(
-            self.tmp,
-            goal="v5",
-            ready_phases=["F1"],
-            dirty_since_evidence=True,
-            scope_violations=["outside.py"],
-            stuck_gates={"G1": 2},
-            focus={"phase": "F1", "do_not": ["no"], "core": ["c — v"]},
-        )
-        report = self.status.read_runs(self.tmp)
+    def test_contract_paths_reads_json_only_and_ignores_markdown_views(self):
+        runs = self.write_contract(self.tmp, "demo")
+        (runs / "ghost.md").write_text("# Orphan view\n", encoding="utf-8")
+        paths = self.status._contract_paths(os.path.realpath(self.tmp))
+        self.assertEqual([slug for slug, _p in paths], ["demo"])
+        self.assertTrue(paths[0][1].name.endswith(".json"))
+        status_data = self.status_dict("demo")
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               return_value={"ok": True, "contracts": [status_data]}):
+            report = self.status.read_runs(self.tmp)
         self.assertTrue(report["present"])
+        self.assertEqual(report["total"], 1)
+        self.assertEqual([c["slug"] for c in report["contracts"]], ["demo"])
+
+    def test_read_runs_preserves_v6_fields_and_counts_pending(self):
+        self.write_contract(self.tmp, "demo")
+        self.write_contract(self.tmp, "finished")
+        active = self.status_dict(
+            "demo", done=False,
+            claims={"P1": "open", "P2": "covered"},
+            gates={"G1": "pending"},
+            scope_violations=["outside.py"], stuck_gates={"G1": 2},
+            focus={"phase": "F1", "do_not": ["no"]},
+        )
+        finished = self.status_dict("finished", lifecycle="done", done=True,
+                                    claims={}, gates={}, next="done")
+        calls = []
+
+        def fake(resource, action, args, worktree, timeout=30):
+            calls.append((resource, action, args, worktree, timeout))
+            return {"ok": True, "contracts": [active, finished]}
+
+        with mock.patch.object(self.status.tools, "_call_engine", side_effect=fake):
+            report = self.status.read_runs(self.tmp, timeout=7)
+        self.assertEqual(calls, [("run", "list", {}, os.path.realpath(self.tmp), 7)])
+        self.assertTrue(report["present"])
+        self.assertEqual(report["total"], 2)
+        self.assertEqual(report["active"], 1)
         self.assertEqual(report["pending"], 1)
-        row = report["contracts"][0]
-        self.assertEqual(row["ready_phases"], ["F1"])
-        self.assertTrue(row["dirty_since_evidence"])
-        self.assertEqual(row["scope_violations"], ["outside.py"])
-        self.assertEqual(row["stuck_gates"], {"G1": 2})
-        self.assertEqual(row["focus"]["phase"], "F1")
+        rows = {row["slug"]: row for row in report["contracts"]}
+        demo = rows["demo"]
+        self.assertTrue(demo["active"])
+        self.assertFalse(demo["done"])
+        self.assertEqual(demo["pending_claims"], 1)
+        self.assertEqual(demo["pending_gates"], 1)
+        self.assertEqual(demo["current_phase"], "F1")
+        self.assertEqual(demo["ready_phases"], ["F1"])
+        self.assertEqual(demo["next"], "run G1")
+        self.assertEqual(demo["revision"], 3)
+        self.assertEqual(demo["scope_violations"], ["outside.py"])
+        self.assertEqual(demo["stuck_gates"], {"G1": 2})
+        self.assertEqual(demo["focus"]["phase"], "F1")
+        self.assertIsInstance(demo["updated"], int)
+        self.assertGreaterEqual(demo["stale_secs"], 0)
+        self.assertFalse(rows["finished"]["active"])
+        self.assertTrue(rows["finished"]["done"])
+        self.assertIsInstance(report["updated"], int)
+        self.assertGreaterEqual(report["stale_secs"], 0)
+
+    def test_read_run_forwards_timeout_and_unwraps_contract(self):
+        self.write_contract(self.tmp, "demo")
+        status_data = self.status_dict("demo")
+        calls = []
+
+        def fake(resource, action, args, worktree, timeout=30):
+            calls.append((resource, action, args, worktree, timeout))
+            return {"ok": True, "contract": status_data}
+
+        with mock.patch.object(self.status.tools, "_call_engine", side_effect=fake):
+            report = self.status.read_run(self.tmp, "demo", timeout=9)
+        self.assertTrue(report["present"])
+        self.assertEqual(report["status"], status_data)
+        self.assertEqual(calls, [("run", "status", {"slug": "demo"},
+                                  os.path.realpath(self.tmp), 9)])
+
+    def test_engine_errors_are_reported_not_raised(self):
+        self.write_contract(self.tmp, "demo")
+        with mock.patch.object(self.status.tools, "_call_engine",
+                               return_value={"ok": False, "error": "engine down"}):
+            listing = self.status.read_runs(self.tmp)
+            detail = self.status.read_run(self.tmp, "demo")
+        self.assertFalse(listing["present"])
+        self.assertEqual(listing["error"], "engine down")
+        self.assertTrue(detail["present"])
+        self.assertEqual(detail["status"], {"error": "engine down"})
+
+    def test_active_and_pending_consume_only_the_v6_shape(self):
+        self.assertTrue(self.status._is_active({"lifecycle": "active"}))
+        self.assertFalse(self.status._is_active({"lifecycle": "draft"}))
+        self.assertFalse(self.status._is_active({"lifecycle": "active", "done": True}))
+        self.assertEqual(self.status._pending(
+            {"claims": {"P1": "open", "P2": "covered"}}, "claims", "covered"), 1)
+        self.assertEqual(self.status._pending({"claims": ["P1"]}, "claims", "covered"), 0)
 
 
 @unittest.skipUnless(_fastapi_available(), "fastapi is not installed in this interpreter")
@@ -534,30 +627,7 @@ class PluginApiRouteTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.api = load_module("riel_plugin_api", DASHBOARD / "plugin_api.py")
-        # The route module resolves its own dashboard half (and through it, its
-        # own tools reference) — the stub must be installed THERE, or the /run
-        # route would answer from the real engine while the test seeds the stub.
-        stub.install(cls.api._ledger_status.tools)
-
-    def test_router_exposes_the_run_route_and_never_the_old_ones(self):
-        paths = {getattr(route, "path", None) for route in self.api.router.routes}
-        self.assertIn("/run", paths)
-        self.assertIn("/health", paths)
-        self.assertNotIn("/ledger", paths, "the old ledger route is gone")
-        self.assertNotIn("/contract", paths, "the old contract route is gone")
-
-    def test_all_task_routes_are_sync_defs(self):
-        """Sync defs run on FastAPI's threadpool — no blocker on the event loop."""
-        for route in self.api.router.routes:
-            endpoint = getattr(route, "endpoint", None)
-            if endpoint is None:
-                continue
-            import inspect
-            self.assertFalse(
-                inspect.iscoroutinefunction(endpoint),
-                f"{getattr(route, 'path', '?')} is async: a bounded engine call would block the loop",
-            )
+        cls.api = load_module("riel_plugin_api_v6", DASHBOARD / "plugin_api.py")
 
     def _client(self):
         from fastapi import FastAPI
@@ -567,35 +637,69 @@ class PluginApiRouteTest(unittest.TestCase):
         app.include_router(self.api.router)
         return TestClient(app)
 
+    def test_router_exposes_the_run_route_and_never_the_old_ones(self):
+        paths = {getattr(route, "path", None) for route in self.api.router.routes}
+        self.assertIn("/run", paths)
+        self.assertIn("/health", paths)
+        self.assertNotIn("/ledger", paths)
+        self.assertNotIn("/contract", paths)
+
+    def test_all_task_routes_are_sync_defs(self):
+        import inspect
+        for route in self.api.router.routes:
+            endpoint = getattr(route, "endpoint", None)
+            if endpoint is None:
+                continue
+            self.assertFalse(
+                inspect.iscoroutinefunction(endpoint),
+                f"{getattr(route, 'path', '?')} is async: a bounded engine call would block the loop",
+            )
+
     def test_run_route_returns_the_object(self):
         with tempfile.TemporaryDirectory(prefix="riel-route-") as tmp:
-            tools = load_module("riel_route_tools", PLUGIN / "tools.py")
-            stub.install(tools)
-            stub.seed(tmp, goal="route goal")
-            client = self._client()
-            listing = client.get("/run", params={"worktree": tmp})
-            self.assertEqual(listing.status_code, 200)
-            body = listing.json()
-            self.assertTrue(body["present"])
-            self.assertEqual(body["total"], 1)
-            self.assertEqual(body["contracts"][0]["slug"], "run")
-            self.assertEqual(body["contracts"][0]["status"]["goal"], "route goal")
-            one = client.get("/run", params={"worktree": tmp, "slug": "run"})
-            self.assertEqual(one.status_code, 200)
-            detail = one.json()
-            self.assertTrue(detail["present"])
-            self.assertIn("# Run:", detail["markdown"])
-            self.assertEqual(detail["status"]["goal"], "route goal")
+            runs = Path(tmp) / ".riel" / "runs"
+            runs.mkdir(parents=True)
+            (runs / "demo.json").write_text('{"slug": "demo"}', encoding="utf-8")
+            (runs / "demo.md").write_text("# Run: demo\n", encoding="utf-8")
+            status_data = {
+                "slug": "demo", "lifecycle": "active", "done": False, "rev": 1,
+                "claims": {"P1": "open"}, "gates": {"G1": "pending"}, "open": {},
+                "scope_violations": [], "stuck_gates": {},
+                "current_phase": "F1", "ready_phases": ["F1"], "next": "run G1",
+            }
 
-            missing = client.get("/run", params={"worktree": ""})
-            self.assertEqual(missing.status_code, 200)
-            self.assertFalse(missing.json()["present"])
+            def fake(resource, action, args, worktree, timeout=30):
+                if action == "list":
+                    return {"ok": True, "contracts": [status_data]}
+                if action == "status":
+                    return {"ok": True, "contract": status_data}
+                return {"ok": False, "error": "unexpected action"}
+
+            with mock.patch.object(self.api._ledger_status.tools, "_call_engine",
+                                   side_effect=fake):
+                client = self._client()
+                listing = client.get("/run", params={"worktree": tmp})
+                self.assertEqual(listing.status_code, 200)
+                body = listing.json()
+                self.assertTrue(body["present"])
+                self.assertEqual(body["total"], 1)
+                self.assertEqual(body["contracts"][0]["slug"], "demo")
+                self.assertEqual(body["contracts"][0]["status"]["next"], "run G1")
+                one = client.get("/run", params={"worktree": tmp, "slug": "demo"})
+                self.assertEqual(one.status_code, 200)
+                detail = one.json()
+                self.assertTrue(detail["present"])
+                self.assertIn("# Run: demo", detail["markdown"])
+                self.assertEqual(detail["status"]["lifecycle"], "active")
+                missing = client.get("/run", params={"worktree": ""})
+                self.assertEqual(missing.status_code, 200)
+                self.assertFalse(missing.json()["present"])
 
     def test_health_reports_the_bundled_engine_and_no_cwd(self):
         payload = self._client().get("/health").json()
         self.assertTrue(payload["ok"], payload)
         self.assertTrue(payload["engine"].endswith("run.py"))
-        self.assertNotIn("cwd", payload, "/health must not leak the gateway's cwd")
+        self.assertNotIn("cwd", payload)
 
 
 @unittest.skipUnless(_node_available(), "node is not installed")

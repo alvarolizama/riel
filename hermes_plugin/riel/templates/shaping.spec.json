@@ -1,0 +1,30 @@
+{
+  "question": "How do tenants isolate in checkout?",
+  "answer": "By the tenant_id column on orders, decided by the owner.",
+  "decided_by": "owner",
+  "findings": [
+    {
+      "id": "F1",
+      "title": "orders already carries tenant_id",
+      "body": "The orders table has a tenant_id column indexed since the first migration.",
+      "source": "owner: architecture brief"
+    },
+    {
+      "id": "F2",
+      "title": "Listing queries ignore the caller tenant",
+      "body": "The context lists every order without filtering.",
+      "source": "https://example.com/orders-context"
+    }
+  ],
+  "not_wanted": [
+    "One database per tenant — high operational cost",
+    "A separate service per tenant — out of scope"
+  ],
+  "decisions": [
+    "Composite index on (tenant_id, inserted_at)",
+    "Filter at the context boundary, not in the controller"
+  ],
+  "open": [
+    "Backfill plan for historical rows"
+  ]
+}

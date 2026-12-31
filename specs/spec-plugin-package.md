@@ -1,107 +1,56 @@
 # Spec 3 — The Hermes plugin package
 
-Riel 5.1 ships as one installed copy of `hermes_plugin/riel/`. The package
-contains its prose (`guide/`), engine (`engine/run.py`, `engine/params.py`),
-three artifact templates (`run.md`, `shaping.md`, `project.md`), typed handlers,
-the `pre_verify` hook, settings, slash command and desktop integration. There are
-no external guides, package symlinks, root skills, PATH entries or generated
-build copies.
+Riel 6.0.0 ships as one installed copy of `hermes_plugin/riel/`. The package contains its prose (`guide/`), the stdlib engine (`engine/run.py`), JSON reference templates (`templates/*.spec.json`), typed handlers, the `pre_verify` hook, settings, slash command, dashboard routes and desktop chip. There are no external guides, package symlinks, root skills, PATH entries or generated build copies.
 
 ## Product and operational state
 
-Only the package is installed. Task-local `.riel/` remains in its worktree and
-outside the package. The engine exclusively writes `.riel/runs/<slug>.md` (and
-its runtime `## Scope` section), reads `.riel/shapings/<slug>.md`, and derives
-`.riel/project.md` progress. The previous contract and ledger files are
-unsupported as inputs or state, without migration; state resolution cannot
-silently fall back to them or to another session's cwd.
+Only the package is installed. Task-local `.riel/` remains in its worktree. The engine exclusively writes `.riel/runs/slug.json` and its generated view `.riel/runs/slug.md`, `.riel/shapings/slug.json` and view, `.riel/project.json` and view, logs under `.riel/logs/`, and archive copies under `.riel/archive/`. Legacy v5 files are not read and there is no migration.
 
-Seven tools are registered in `provides_tools`: `riel_guide`, `riel_project`,
-`riel_shape`, `riel_run`, `riel_note`, `riel_clean` and `riel_check`.
-`provides_hooks` lists `pre_verify`. Every tool returns the common
-`{tool, worktree, exit_code, passed, stdout, stderr}` envelope, including invalid
-input and disabled-group refusals; every schema sets
-`additionalProperties: false` and handlers reject unknown parameters with the
-accepted list. Internal engine argv never reaches callers.
+## Manifest and registration
 
-## Hot paths and concurrency
+`plugin.yaml` declares:
 
-All in-process calls receive their own output and error sinks. They never
-redirect process-global stdout, chdir, inherit mutable task state or cache a
-transient loader failure permanently. Storage paths are explicit and resolved
-per session (explicit `worktree` → recorded session cwd by
-`task_id`/`session_id`/`session_key` → `TERMINAL_CWD` → process cwd), and the
-resolver never returns the empty string. Environment cwd is not worktree
-identity in multiplexed sessions. A failed engine load yields a retry on the next
-call, not an invisible permanent quality reduction.
+- `name: riel`, `version: 6.0.0`, author, license, homepage and a v6 description.
+- `provides_tools` exactly, in order: `riel_guide`, `riel_project`, `riel_shape`, `riel_run`, `riel_note`, `riel_clean`. There is no `riel_check`.
+- `provides_hooks: [pre_verify]`.
+- `config_schema` with exactly seven keys: `gate` (bool, default true), `gate_attempts` (int, default 1, 0–10), `gate_timeout` (int, default 120), `sync_todos` (bool, default true), `context` (bool, default true), `harness_note` (str, default empty) and `tools` (bool, default true).
 
-Engine writes use an atomic replacement and strict symlink confinement. State
-does not follow symlinks outside the worktree. Activate/rebase and the brief
-evidence-write phase of `note` serialize under a file lock; the gate command
-itself runs outside the lock, and `note` refuses if the contract changed while
-the command ran. Readers take no lock and observe either complete revisions or
-explicit errors, never a blank truncate-then-write state.
+`__init__.py` registers the six tools from `schemas.SCHEMAS` with `check_fn` for the `tools` switch, registers the `riel` system prompt section (position `after_memory`, max 3000 chars), registers the `riel` command, registers the `pre_verify` hook, and configures TodoStore context. The registration log reports six tools. `schemas.py` holds six schemas in order (`riel_guide`, `riel_project`, `riel_shape`, `riel_run`, `riel_note`, `riel_clean`), each with `additionalProperties: false`; `tools.py` handlers reject unknown parameters with an `ok: false` envelope naming the parameter and accepted list.
 
-## Prose and prompt
+## Envelope and concurrency
 
-`guide.py` is the one prose reader. Each of project, run, shaping, delegate and
-tools has frontmatter `topic`, `trigger` and `version`; `riel_guide` serves the
-topic index with no argument, a guide's section outline with `topic`, one
-`## heading` with `section` (exact > prefix > substring, case-insensitive), and
-the body only with `full=true`. The served text appears once, in `stdout`; there
-is no duplicate `content` field. No Hermes skill is registered beside these
-sources.
+Every response, success or refusal, is one flat JSON object `{tool, worktree, ok, ...}`. `ok` is the operation outcome; `riel_note` adds `passed` and `gate_passed` for gate command results. `riel_guide` returns `{tool, worktree, ok, topic, section, markdown, bytes}`. `riel_clean` returns `{tool, worktree, ok, cleaned, archived, ...}`. Tool results are serialized with `json.dumps(..., ensure_ascii=False)`.
 
-The `riel` prompt section is static: HEAD, the live topic line, the door line
-listing the seven tools (noting they are deferred and reached with
-`tool_search "riel"`), and the bounded `harness_note` operator slot. It never
-carries volatile worktree or run state, because Hermes freezes prompt sections
-once per session.
+`tools._call_engine(resource, action, args, worktree, timeout)` calls `engine.dispatch(request, worktree)` in process and returns the dict; on load failure it retries on the next call and falls back to the engine CLI subprocess (`python3 engine/run.py --worktree DIR "json-request"`), parsing one JSON line. `worktree` resolves per call: explicit argument → session recorded cwd by `task_id`, then `session_id`, then `session_key` → `TERMINAL_CWD` → `os.getcwd()`, never empty.
 
-`plugin.yaml` `config_schema` declares exactly:
+Engine writes are atomic with strict symlink confinement. Activate, pause, resume, supersede, abandon, archive and the evidence write of `note` serialize under `.riel/.run.lock`; gate commands run outside the lock and the write re-checks gate commands under lock. Readers take no lock.
 
-- group switches: `gate` (bool, default true), `tools` (bool, default true),
-  `context` (bool, default true);
-- extras: `gate_attempts` (int, default 1, 0–10; Hermes also caps at
-  `agent.max_verify_nudges` = 3), `gate_timeout` (int, default 120 s, live-read
-  by `riel_note`), `sync_todos` (bool, default true), `harness_note` (str,
-  default `""`).
+## Prose, prompt and settings
 
-`settings.py` reads the live values per call and validates writes; `GROUP_KEYS`
-covers the three switches while `/riel timeout N` and `/riel sync on|off` write
-`gate_timeout` and `sync_todos` through the same validated surface. The
-`pre_verify` gate reads structured `run list --no-todos` status instead of
-counting arbitrary verified lines. It is bounded, switchable, reads settings live
-per turn (gate on/off applies next turn) and ignores drafts, done runs, owner-
-waiting runs and `.riel/`-only edits.
+`guide.py` is the one prose reader over five topics: `run`, `shaping`, `project`, `delegate`, `tools`. Each file has frontmatter `topic` (equals stem), `trigger` and `version`; every `##` section is below 2.5 KB and opens with prose. `riel_guide` serves the index without arguments, the section outline with `topic`, one section with `section` (exact, then prefix, then case-insensitive substring), and the full body with `full=true`; the text appears once in `markdown` with its UTF-8 byte count.
+
+The `riel` prompt section is static: HEAD, live topic line, door line naming the six tools (with the `tool_search "riel"` note) and the bounded `harness_note` (400 chars). No Hermes skill is registered. `settings.py` reads live values under `plugins.entries.riel.settings`, validates writes (bool switches, int `gate_attempts` 0–10 and `gate_timeout` 1–3600, bool `sync_todos`, string `harness_note` max 400) and writes only through `hermes_cli.plugins_state.save_plugin_setting`. `GROUP_KEYS` are `gate`, `tools`, `context`. `commands.py` handles `/riel status`, `/riel on` and `/riel off` for those groups, `/riel timeout N`, `/riel sync on|off`, and `/riel note TEXT` (`-` clears).
+
+`todos.py` synchronizes the flat projection rows only after mutations when a live store exists for the session, namespaces by `riel-slug-`, preserves user rows and other contracts, removes a slug's rows on terminal lifecycle and clears all `riel-` rows on `clean`, and never writes warnings to stderr.
 
 ## Desktop API and UI
 
-The desktop client reads `/api/plugins/riel/` routes:
+`dashboard/plugin_api.py` mounts an `APIRouter` under `/api/plugins/riel/` with synchronous handlers and these routes:
 
-- `GET /health` → `{ok, engine}` (no gateway cwd).
-- `GET /run?worktree=<cwd>` → the listing `{present, worktree, contracts,
-  active, pending, total}`; with `&slug=<slug>` → one contract
-  `{present, worktree, slug, markdown, status}` with bounded, symlink-confined
-  Markdown plus the engine's `run status` object.
-- `GET /settings` → `{ok: true, …state}`; `POST /settings` validates a patch
-  through the single writer and returns the new state or `{ok: false, error}`.
-- `GET /session_cwd?session_id=…` → the focused session's stored worktree.
+- `GET /health` → `{ok, engine}`; ok is whether the bundled engine exists. No gateway cwd.
+- `GET /run?worktree=...` → listing `{present, worktree, contracts, active, pending, total}`. With `&slug=...` → one contract `{present, worktree, slug, markdown, status}` where `markdown` is the generated `.riel/runs/slug.md` view and `status` is the engine's run status dict. Missing or empty `worktree` returns `present: false` with an error.
+- `GET /settings` → `{ok: true, ...state}` with `gate`, `tools`, `context`, `harness_note`, `gate_attempts`, `gate_timeout`, `sync_todos`.
+- `POST /settings` → validates the patch through the single settings writer and returns `{ok: true, ...state}` or `{ok: false, error}`.
+- `GET /session_cwd?session_id=...` → `{found, cwd}` for the focused session's stored worktree; missing `session_id` returns `found: false` with an error.
 
-The worktree parameter is not arbitrary filesystem authority: the target remains
-exactly `.riel/runs/<slug>.md` without symlink escapes. Responses are bounded and
-carry explicit missing/error states. Synchronous routes let FastAPI use its
-threadpool instead of blocking the event loop. The chip polls `run list
---no-todos` through `tools._engine_call` once per request (no TodoStore side
-effect) and never reimplements validation.
+`dashboard/ledger_status.py` reads runs from `.riel/runs/*.json` and returns both the `.md` view and the engine status via `tools._call_engine("run", "status", ...)` / `("run", "list", {})`, without the tool wrapper and without TodoStore. `desktop/plugin.js` registers one chip in `statusBar.right`: hidden with no contract, `Riel` at rest, `Riel ● tool-name` while a tool runs; the dialog opens the generated Markdown and the chip registers two commands toggling `gate` and `context` through `/settings`.
 
 ## Installation
 
-`hermes plugins install` copies the `hermes_plugin/riel` subdirectory into
-`$HERMES_HOME/plugins/riel` (the repo checkout does not survive). The package
-tree is the source, not a copyable intermediate tree. Uncommitted changes do not
-travel through the commit installer. Desktop and gateway loading follow their
-next-session/reload rules after updating Riel. Plugins are per profile.
+The installer copies the `hermes_plugin/riel` subdirectory into `$HERMES_HOME/plugins/riel`; the repo checkout does not survive. The installed copy has no `.git`, so `hermes plugins update` does not apply: upgrade by reinstalling:
 
-Verify with the real suite and Mermaid checks (`make test`, `make lint`,
-`make digest`, `make validate`) before publishing the installable commit.
+```
+hermes plugins install "https://github.com/alvarolizama/riel.git#hermes_plugin/riel" --force --enable --yes-deps
+```
+
+A provenance drift notice is expected because the package is installed as a subdirectory rather than a full-repo clone. Plugins are per profile under `$HERMES_HOME/plugins/`. Restart the gateway from outside the gateway process after installing or updating, then start a new session. Validate discovery with `hermes plugins validate hermes_plugin/riel`, and verify the repo with `make test`, `make lint`, `make validate` and `make digest` before publishing.
